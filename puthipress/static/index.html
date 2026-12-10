@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>পুঁথিপ্রেস · PuthiPress — Bangla &amp; English PDF to EPUB 3 Studio</title>
+  <meta name="description" content="Convert digital or scanned Bengali and English PDF books into clean, dark-mode-ready EPUB 3 editions with embedded Noto Serif typography, popup footnotes, figures, and side-by-side proofreading."/>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 24' fill='none'%3E%3Cpath d='M2.5 4.2C6.2 3.2 10.6 3.7 14 6.2C17.4 3.7 21.8 3.2 25.5 4.2V19.6C21.8 18.6 17.4 19.1 14 21.5C10.6 19.1 6.2 18.6 2.5 19.6V4.2Z' fill='%23fcfaf5' stroke='%2398361f' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M14 6.2V21.5' stroke='%2398361f' stroke-width='1.8'/%3E%3C/svg%3E"/>
+  <link rel="stylesheet" href="/static/styles.css"/>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button type="button" id="btn-home" class="brand" aria-label="PuthiPress home">
+        <svg class="brand-mark" viewBox="0 0 28 24" width="26" height="22" fill="none" aria-hidden="true">
+          <path d="M2.5 4.2C6.2 3.2 10.6 3.7 14 6.2C17.4 3.7 21.8 3.2 25.5 4.2V19.6C21.8 18.6 17.4 19.1 14 21.5C10.6 19.1 6.2 18.6 2.5 19.6V4.2Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+          <path d="M14 6.2V21.5" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M6.2 8.7C8.2 8.4 10 8.8 11.4 9.6M6.2 12.1C8.2 11.8 10 12.2 11.4 13M6.2 15.5C8.2 15.2 10 15.6 11.4 16.4" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" opacity="0.65"/>
+          <path d="M21.8 8.7C19.8 8.4 18 8.8 16.6 9.6M21.8 12.1C19.8 11.8 18 12.2 16.6 13" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" opacity="0.65"/>
+        </svg>
+        <span class="brand-bn">পুঁথিপ্রেস</span>
+        <span class="brand-sep" aria-hidden="true">·</span>
+        <span class="brand-en">PuthiPress</span>
+      </button>
+
+      <nav class="topbar-actions" aria-label="Workspace controls">
+        <button type="button" id="btn-status-modal" class="ghost-btn status-trigger">
+          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <span data-i18n="nav_engine_status">ইঞ্জিন অবস্থা</span>
+        </button>
+        <button type="button" id="btn-history-drawer" class="ghost-btn hidden">
+          <span data-i18n="nav_library">সাম্প্রতিক বই</span>
+          <span id="history-count" class="count-tag">0</span>
+        </button>
+        <div class="lang-switch" role="group" aria-label="Interface language">
+          <button type="button" id="lang-bn" class="lang-btn active">বাংলা</button>
+          <button type="button" id="lang-en" class="lang-btn">EN</button>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- STAGE 1: UPLOAD STUDIO -->
+    <section id="stage-upload" class="stage stage-upload">
+      <div class="hero-copy">
+        <h1 data-i18n="hero_title">PDF থেকে ঝকঝকে বাংলা ও ইংরেজি EPUB 3</h1>
+        <p class="hero-sub" data-i18n="hero_sub">ডিজিটাল টেক্সট PDF মুহূর্তেই অফলাইনে, আর স্ক্যান করা বই Gemini Vision AI বা অফলাইন Tesseract OCR দিয়ে ফন্ট, ফুটনোট ও মানচিত্রসহ রূপান্তর করুন।</p>
+      </div>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="dropzone-hint">
+        <input type="file" id="pdf-input" accept=".pdf,application/pdf" class="sr-only"/>
+        <svg class="drop-icon" viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true">
+          <path d="M11 6H23.5L31 13.5V33C31 33.8 30.3 34.5 29.5 34.5H11C10.2 34.5 9.5 33.8 9.5 33V7.5C9.5 6.7 10.2 6 11 6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          <path d="M23 6V14H31" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          <path d="M20 27.5V18.5M20 18.5L16.2 22.3M20 18.5L23.8 22.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <p class="drop-title" id="dropzone-label" data-i18n="drop_title">এখানে PDF ফাইল টেনে ছাড়ুন অথবা ক্লিক করে বাছুন</p>
+        <p class="drop-hint" id="dropzone-hint" data-i18n="drop_hint">সর্বোচ্চ ৩০০ MB · বাংলা, ইংরেজি ও মিশ্র ভাষা · লোকালি আপনার কম্পিউটারেই প্রসেস হয়</p>
+        <span class="btn-primary drop-cta" id="drop-cta-text" data-i18n="drop_btn">PDF নির্বাচন করুন</span>
+      </div>
+
+      <div class="upload-progress hidden" id="upload-busy">
+        <div class="indeterminate-track"><div class="indeterminate-bar"></div></div>
+        <p data-i18n="uploading_msg">PDF বিশ্লেষণ ও কভার প্রিভিউ তৈরি হচ্ছে…</p>
+      </div>
+
+      <ul class="feature-strip" aria-label="Capabilities">
+        <li data-i18n="feat_fonts">বিল্ট-ইন Noto Serif বাংলা ও ইংরেজি ফন্ট</li>
+        <li data-i18n="feat_footnotes">পপ-আপ ফুটনোট ও ক্লিকেবল সূচিপত্র</li>
+        <li data-i18n="feat_figures">মানচিত্র ও টেবিল সংরক্ষণ</li>
+        <li data-i18n="feat_editor">স্ক্যান পাশে রেখে সম্পাদনা ও রিবিল্ড</li>
+      </ul>
+
+      <section id="recent-inline" class="recent-inline hidden">
+        <h2 class="eyebrow" data-i18n="recent_heading">সাম্প্রতিক রূপান্তর</h2>
+        <div id="recent-inline-list" class="recent-list"></div>
+      </section>
+    </section>
+
+    <!-- STAGE 2: BOOK WORKBENCH -->
+    <section id="stage-workbench" class="stage stage-workbench hidden">
+      <div class="workbench-grid">
+        <!-- Left column: cover mockup + diagnostics -->
+        <aside class="cover-rail">
+          <div class="book-frame" id="book-frame">
+            <img id="cover-img" src="" alt="Book cover preview"/>
+            <div class="spine-sheen" aria-hidden="true"></div>
+            <div id="cover-disabled-overlay" class="cover-disabled-overlay hidden" data-i18n="cover_excluded">প্রচ্ছদ বাদ দেওয়া হয়েছে</div>
+          </div>
+
+          <div class="cover-controls">
+            <label class="check-row">
+              <input type="checkbox" id="opt-include-cover" checked/>
+              <span data-i18n="opt_include_cover">প্রচ্ছদ যুক্ত করুন</span>
+            </label>
+            <label class="check-row" id="row-auto-crop">
+              <input type="checkbox" id="opt-auto-crop" checked/>
+              <span data-i18n="opt_auto_crop">সাদা মার্জিন অটো-ক্রপ</span>
+            </label>
+            <div class="cover-btn-row">
+              <label class="secondary-btn small-btn" for="custom-cover-input" data-i18n="btn_replace_cover">নতুন কভার দিন</label>
+              <input type="file" id="custom-cover-input" accept="image/jpeg,image/png,image/webp" class="sr-only"/>
+            </div>
+          </div>
+
+          <dl class="diag-list" id="diag-list">
+            <div class="diag-row"><dt data-i18n="diag_file">ফাইল</dt><dd id="diag-filename" class="truncate">—</dd></div>
+            <div class="diag-row"><dt data-i18n="diag_pages">মোট পৃষ্ঠা</dt><dd id="diag-pages">—</dd></div>
+            <div class="diag-row"><dt data-i18n="diag_size">সাইজ</dt><dd id="diag-size">—</dd></div>
+            <div class="diag-row"><dt data-i18n="diag_type">ধরন</dt><dd id="diag-type">—</dd></div>
+            <div class="diag-row"><dt data-i18n="diag_lang">শনাক্ত ভাষা</dt><dd id="diag-lang">—</dd></div>
+            <div class="diag-row"><dt data-i18n="diag_cover_dim">কভার মাপ</dt><dd id="diag-cover-dim">—</dd></div>
+          </dl>
+
+          <p id="doc-type-banner" class="callout hidden"></p>
+        </aside>
+
+        <!-- Right column: editorial form -->
+        <form id="convert-form" class="editorial-form" novalidate>
+          <div class="form-head">
+            <h2 class="section-title" data-i18n="wb_title">বইয়ের তথ্য ও রূপান্তর সেটিংস</h2>
+            <button type="button" id="btn-pick-another" class="link-btn" data-i18n="btn_pick_another">অন্য PDF বাছুন</button>
+          </div>
+
+          <fieldset class="form-group">
+            <legend class="eyebrow" data-i18n="grp_metadata">বইয়ের বিবরণ</legend>
+            <div class="field">
+              <label for="opt-title" data-i18n="lbl_title">বইয়ের নাম</label>
+              <input type="text" id="opt-title" class="serif-input" required/>
+            </div>
+            <div class="field-row cols-2">
+              <div class="field">
+                <label for="opt-author" data-i18n="lbl_author">লেখক</label>
+                <input type="text" id="opt-author" class="serif-input"/>
+              </div>
+              <div class="field">
+                <label for="opt-publisher" data-i18n="lbl_publisher">প্রকাশক</label>
+                <input type="text" id="opt-publisher" class="serif-input"/>
+              </div>
+            </div>
+            <div class="field-row cols-3">
+              <div class="field">
+                <label for="opt-date" data-i18n="lbl_date">প্রকাশকাল</label>
+                <input type="text" id="opt-date" placeholder="2024"/>
+              </div>
+              <div class="field">
+                <label for="opt-isbn" data-i18n="lbl_isbn">ISBN</label>
+                <input type="text" id="opt-isbn" placeholder="978-..."/>
+              </div>
+              <div class="field">
+                <label for="opt-language" data-i18n="lbl_language">ভাষা</label>
+                <select id="opt-language">
+                  <option value="auto" data-i18n="lang_auto">অটো শনাক্ত</option>
+                  <option value="bn" data-i18n="lang_bn">বাংলা</option>
+                  <option value="en" data-i18n="lang_en">English</option>
+                  <option value="bn+en" data-i18n="lang_mixed">বাংলা + English</option>
+                </select>
+              </div>
+            </div>
+          </fieldset>
+
+          <fieldset class="form-group">
+            <legend class="eyebrow" data-i18n="grp_engine">রিডিং ও OCR ইঞ্জিন</legend>
+            <div class="segmented" role="radiogroup" aria-label="Extraction mode">
+              <label class="seg-opt">
+                <input type="radio" name="mode" value="auto" checked/>
+                <span data-i18n="mode_auto">স্মার্ট অটো</span>
+              </label>
+              <label class="seg-opt">
+                <input type="radio" name="mode" value="text"/>
+                <span data-i18n="mode_text">ডিজিটাল টেক্সট</span>
+              </label>
+              <label class="seg-opt">
+                <input type="radio" name="mode" value="gemini"/>
+                <span data-i18n="mode_gemini">Gemini Vision AI</span>
+              </label>
+              <label class="seg-opt">
+                <input type="radio" name="mode" value="tesseract"/>
+                <span data-i18n="mode_tess">অফলাইন Tesseract</span>
+              </label>
+            </div>
+            <p class="field-note" id="mode-description"></p>
+
+            <div id="gemini-panel" class="engine-subpanel">
+              <div class="field-row cols-2">
+                <div class="field">
+                  <label for="opt-gemini-key">
+                    <span data-i18n="lbl_gemini_key">Gemini API Key</span>
+                    <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="inline-link" data-i18n="link_get_key">কী সংগ্রহ করুন ↗</a>
+                  </label>
+                  <div class="input-with-btn">
+                    <input type="password" id="opt-gemini-key" autocomplete="off" placeholder="AIza..."/>
+                    <button type="button" id="btn-toggle-key" class="icon-inline-btn" aria-label="Show or hide key">Show</button>
+                  </div>
+                  <label class="check-row compact-check">
+                    <input type="checkbox" id="opt-remember-key"/>
+                    <span data-i18n="opt_remember_key">এই ব্রাউজারে সংরক্ষণ রাখুন (সার্ভার ফাইলে সেভ হয় না)</span>
+                  </label>
+                </div>
+                <div class="field">
+                  <label for="opt-gemini-model" data-i18n="lbl_gemini_model">মডেল</label>
+                  <select id="opt-gemini-model"></select>
+                  <p class="field-note" id="model-note"></p>
+                </div>
+              </div>
+
+              <div class="field-row cols-2 align-end">
+                <div class="field">
+                  <label for="opt-concurrency">
+                    <span data-i18n="lbl_concurrency">একসাথে পৃষ্ঠা প্রসেস (Workers)</span>:
+                    <strong id="val-concurrency">3</strong>
+                  </label>
+                  <input type="range" id="opt-concurrency" min="1" max="5" step="1" value="3"/>
+                </div>
+                <label class="check-row" id="row-crosscheck">
+                  <input type="checkbox" id="opt-crosscheck"/>
+                  <span data-i18n="opt_crosscheck">Tesseract দিয়ে স্বাধীন ক্রস-চেক</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="tess-warning" class="callout callout-warn hidden">
+              <span data-i18n="tess_missing_note">এই কম্পিউটারে Tesseract পাওয়া যায়নি।</span>
+              <button type="button" class="link-btn" id="btn-open-install" data-i18n="btn_how_install">ইনস্টল গাইড দেখুন</button>
+            </div>
+          </fieldset>
+
+          <fieldset class="form-group">
+            <legend class="eyebrow" data-i18n="grp_layout">পৃষ্ঠা সীমা ও টাইপোগ্রাফি</legend>
+            <div class="field-row cols-3">
+              <div class="field">
+                <label for="opt-page-range" data-i18n="lbl_page_range">পৃষ্ঠা রেঞ্জ (ঐচ্ছিক)</label>
+                <input type="text" id="opt-page-range" placeholder="1-10, 15-20"/>
+              </div>
+              <div class="field">
+                <label for="opt-line-height">
+                  <span data-i18n="lbl_line_height">লাইন উচ্চতা</span>:
+                  <strong id="val-line-height">1.72</strong>
+                </label>
+                <input type="range" id="opt-line-height" min="1.45" max="1.95" step="0.02" value="1.72"/>
+              </div>
+              <div class="field">
+                <label data-i18n="lbl_align">টেক্সট অ্যালাইনমেন্ট</label>
+                <div class="segmented segmented-sm">
+                  <label class="seg-opt">
+                    <input type="radio" name="text_align" value="justify" checked/>
+                    <span data-i18n="align_justify">Justify</span>
+                  </label>
+                  <label class="seg-opt">
+                    <input type="radio" name="text_align" value="left"/>
+                    <span data-i18n="align_left">Left</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="check-grid">
+              <label class="check-row"><input type="checkbox" id="opt-embed-fonts" checked/><span data-i18n="opt_embed_fonts">Noto Serif বাংলা ও ইংরেজি ফন্ট এমবেড</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-auto-chapters" checked/><span data-i18n="opt_auto_chapters">অটো অধ্যায় বিভাজন ও সূচিপত্র</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-strip-hf" checked/><span data-i18n="opt_strip_hf">হেডার ও বাড়তি পেজ নম্বর সরান</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-extract-figures" checked/><span data-i18n="opt_extract_figures">মানচিত্র ও ছবি আলাদা করে যুক্ত</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-footnotes" checked/><span data-i18n="opt_footnotes">ক্লিকেবল পপ-আপ ফুটনোট</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-page-anchors" checked/><span data-i18n="opt_page_anchors">মুদ্রিত পৃষ্ঠা অ্যাংকর ও নির্ঘণ্ট লিংক</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-title-page" checked/><span data-i18n="opt_title_page">শিরোনাম পৃষ্ঠা তৈরি</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-verbatim" checked/><span data-i18n="opt_verbatim">মূল বানান হুবহু সংরক্ষণ</span></label>
+            </div>
+          </fieldset>
+
+          <div class="form-actions">
+            <button type="submit" id="btn-start-convert" class="btn-primary btn-lg" data-i18n="btn_convert">EPUB 3 তৈরি করুন</button>
+            <button type="button" id="btn-force-reconvert" class="secondary-btn hidden" data-i18n="btn_reextract">নতুন করে সব পাতা পড়ুন</button>
+            <button type="button" id="btn-back-to-result" class="link-btn hidden" data-i18n="btn_back_result">আগের প্রিভিউয়ে ফিরুন</button>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- STAGE 3: LIVE PROGRESS -->
+    <section id="stage-progress" class="stage stage-progress hidden">
+      <div class="progress-sheet">
+        <div class="progress-head">
+          <img id="prog-thumb" class="prog-thumb" src="" alt=""/>
+          <div class="progress-meta">
+            <p class="eyebrow" id="prog-status-label">Converting</p>
+            <h2 id="prog-title" class="section-title">—</h2>
+            <p id="prog-subtitle" class="field-note">—</p>
+          </div>
+        </div>
+
+        <div class="meter-wrap">
+          <div class="meter-track"><div id="prog-bar" class="meter-fill" style="width:0%"></div></div>
+          <div class="meter-stats">
+            <span id="prog-fraction">0 / 0</span>
+            <span id="prog-percent">0%</span>
+            <span id="prog-time">—</span>
+          </div>
+        </div>
+
+        <p id="prog-error-box" class="callout callout-err hidden"></p>
+
+        <div class="progress-actions">
+          <button type="button" id="btn-cancel-job" class="secondary-btn" data-i18n="btn_pause">বিরতি দিন (Pause)</button>
+          <button type="button" id="btn-resume-job" class="btn-primary hidden" data-i18n="btn_resume">যেখান থেকে থেমেছে সেখান থেকে চালান</button>
+          <button type="button" id="btn-edit-settings" class="secondary-btn hidden" data-i18n="btn_settings">সেটিংস পরিবর্তন</button>
+          <button type="button" id="btn-prog-new" class="link-btn hidden" data-i18n="btn_new_book">নতুন বই</button>
+        </div>
+
+        <div class="log-panel">
+          <div class="log-head">
+            <span class="eyebrow" data-i18n="log_title">প্রসেস লগ</span>
+            <span id="prog-method-badge" class="mono-tag hidden">—</span>
+          </div>
+          <div id="prog-log" class="log-stream" aria-live="polite"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STAGE 4: READER PREVIEW & SIDE-BY-SIDE PROOFREADER -->
+    <section id="stage-result" class="stage stage-result hidden">
+      <div class="result-bar">
+        <div class="result-summary">
+          <h2 id="res-title" class="result-title">—</h2>
+          <p id="res-metrics" class="result-metrics">—</p>
+        </div>
+        <div class="result-actions">
+          <span id="res-valid-badge" class="valid-badge"></span>
+          <button type="button" id="btn-res-settings" class="secondary-btn small-btn" data-i18n="btn_settings">সেটিংস</button>
+          <button type="button" id="btn-res-new" class="ghost-btn" data-i18n="btn_new_book">নতুন বই</button>
+          <a id="btn-download-epub" class="btn-primary" href="#" download data-i18n="btn_download">EPUB ডাউনলোড</a>
+        </div>
+      </div>
+
+      <div id="res-warnings-bar" class="callout callout-warn hidden"></div>
+
+      <div class="studio-frame">
+        <aside class="studio-rail">
+          <div class="rail-tabs" role="tablist">
+            <button type="button" id="tab-chapters" class="rail-tab active" role="tab" aria-selected="true" data-i18n="tab_chapters">অধ্যায়</button>
+            <button type="button" id="tab-pages" class="rail-tab" role="tab" aria-selected="false" data-i18n="tab_pages">পৃষ্ঠা সম্পাদনা</button>
+          </div>
+          <div id="panel-chapters" class="rail-list" role="tabpanel"></div>
+          <div id="panel-pages" class="rail-list hidden" role="tabpanel"></div>
+        </aside>
+
+        <!-- Reader pane -->
+        <div id="pane-reader" class="studio-main">
+          <div class="reader-toolbar">
+            <div class="reader-nav-btns">
+              <button type="button" id="btn-prev-ch" class="icon-btn" title="Previous">‹</button>
+              <span id="reader-ch-name" class="reader-ch-name truncate">—</span>
+              <button type="button" id="btn-next-ch" class="icon-btn" title="Next">›</button>
+            </div>
+            <div class="reader-prefs">
+              <div class="theme-swatches" role="group" aria-label="Reader theme">
+                <button type="button" class="swatch swatch-paper active" data-theme="paper" title="Paper"></button>
+                <button type="button" class="swatch swatch-sepia" data-theme="sepia" title="Sepia"></button>
+                <button type="button" class="swatch swatch-night" data-theme="night" title="Night"></button>
+              </div>
+              <div class="zoom-group">
+                <button type="button" id="btn-font-dec" class="icon-btn" aria-label="Decrease font size">A−</button>
+                <button type="button" id="btn-font-inc" class="icon-btn" aria-label="Increase font size">A+</button>
+              </div>
+            </div>
+          </div>
+          <iframe id="reader-iframe" class="reader-iframe" title="EPUB chapter preview"></iframe>
+        </div>
+
+        <!-- Side-by-side scan vs Markdown editor pane -->
+        <div id="pane-editor" class="studio-main hidden">
+          <div class="reader-toolbar">
+            <span id="editor-page-label" class="reader-ch-name">—</span>
+            <div class="reader-prefs">
+              <button type="button" id="btn-scan-zoom" class="ghost-btn small-ghost" data-i18n="btn_zoom_scan">জুম ১৫০%</button>
+              <button type="button" id="btn-save-page" class="secondary-btn small-btn" data-i18n="btn_save_page">সেভ করুন</button>
+              <button type="button" id="btn-rebuild-epub" class="btn-primary small-btn" data-i18n="btn_rebuild">EPUB রিবিল্ড</button>
+            </div>
+          </div>
+          <div class="editor-split">
+            <div class="scan-viewer" id="scan-viewer">
+              <img id="editor-scan-img" src="" alt="Original PDF scan"/>
+            </div>
+            <textarea id="editor-textarea" class="md-editor" spellcheck="false" aria-label="Page Markdown text"></textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Recent Jobs Drawer -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="history-drawer" class="drawer hidden" aria-label="Recent books">
+    <div class="drawer-head">
+      <h2 class="section-title" data-i18n="recent_heading">সাম্প্রতিক রূপান্তর</h2>
+      <button type="button" id="btn-close-drawer" class="icon-btn" aria-label="Close">×</button>
+    </div>
+    <div id="drawer-list" class="drawer-list"></div>
+  </aside>
+
+  <!-- Engine Status Modal -->
+  <div id="status-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-status-title">
+    <div class="modal-card">
+      <div class="drawer-head">
+        <h2 id="modal-status-title" class="section-title" data-i18n="nav_engine_status">ইঞ্জিন অবস্থা</h2>
+        <button type="button" id="btn-close-modal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <dl class="diag-list modal-diag" id="sys-diag-list"></dl>
+      <div class="install-guide">
+        <h3 class="eyebrow" data-i18n="install_heading">অফলাইন Tesseract OCR ইনস্টল (ঐচ্ছিক)</h3>
+        <div class="cmd-row">
+          <span class="cmd-os">Windows</span>
+          <code>winget install UB-Mannheim.TesseractOCR</code>
+        </div>
+        <p class="field-note" data-i18n="install_win_note">ইনস্টলার চলার সময় “Additional language data → Bengali” টিক দিয়ে দিন।</p>
+        <div class="cmd-row">
+          <span class="cmd-os">macOS</span>
+          <code>brew install tesseract tesseract-lang</code>
+        </div>
+        <div class="cmd-row">
+          <span class="cmd-os">Ubuntu / Debian</span>
+          <code>sudo apt install tesseract-ocr tesseract-ocr-ben tesseract-ocr-eng</code>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/i18n.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

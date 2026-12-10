@@ -1,0 +1,745 @@
+"""Background conversion manager with disk-backed resumable page cache, cooperative cancel,
+live SSE progress streaming, optional Tesseract cross-checking, and instant EPUB rebuild."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import queue
+import re
+import shutil
+import threading
+import time
+import unicodedata
+import uuid
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import pymupdf as fitz
+from PIL import Image
+
+from .epub_builder import build_epub_from_pages
+from .models import ConvertOptions, parse_page_range
+from .ocr_gemini import transcribe_page_gemini
+from .ocr_tesseract import crosscheck_with_tesseract, get_tesseract_status, tesseract_page_to_markdown
+from .pdf_analyzer import analyze_pdf, auto_trim_margins, classify_page, render_page_image
+from .text_extractor import compute_document_profile, extract_digital_page
+
+JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+
+
+def safe_epub_filename(title: str) -> str:
+    cleaned = unicodedata.normalize("NFC", (title or "book")).strip()
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', " ", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+    if not cleaned:
+        cleaned = "book"
+    return f"{cleaned[:120]}.epub"
+
+
+class JobManager:
+    def __init__(self, data_dir: Path, gemini_transport: Optional[Callable[..., str]] = None):
+        self.data_dir = Path(data_dir)
+        self.jobs_dir = self.data_dir / "jobs"
+        self.output_dir = self.data_dir / "output"
+        self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.gemini_transport = gemini_transport
+
+        self._lock = threading.RLock()
+        self._cancel_events: Dict[str, threading.Event] = {}
+        self._threads: Dict[str, threading.Thread] = {}
+        self._subscribers: Dict[str, List[queue.Queue]] = {}
+        self._state_cache: Dict[str, Dict] = {}
+        self._load_existing_jobs()
+
+    def _job_dir(self, job_id: str) -> Path:
+        if not JOB_ID_RE.fullmatch(job_id):
+            raise ValueError("Invalid job identifier.")
+        return self.jobs_dir / job_id
+
+    def _meta_path(self, job_id: str) -> Path:
+        return self._job_dir(job_id) / "meta.json"
+
+    def _load_existing_jobs(self) -> None:
+        for d in sorted(self.jobs_dir.iterdir()):
+            if not d.is_dir() or not JOB_ID_RE.fullmatch(d.name):
+                continue
+            mp = d / "meta.json"
+            if not mp.is_file():
+                continue
+            try:
+                state = json.loads(mp.read_text(encoding="utf-8"))
+                # Interrupted jobs from a prior app shutdown become resumable cancelled jobs
+                if state.get("status") in ("running", "building"):
+                    state["status"] = "cancelled"
+                    state["message"] = "Previous session ended before completion. Click Resume to continue from cached pages."
+                    self._write_meta(d.name, state)
+                self._state_cache[d.name] = state
+            except Exception:
+                continue
+
+    def _write_meta(self, job_id: str, state: Dict) -> None:
+        mp = self._meta_path(job_id)
+        tmp = mp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(mp)
+
+    def _emit(self, job_id: str, event_type: str, payload: Dict) -> None:
+        with self._lock:
+            subs = list(self._subscribers.get(job_id, []))
+        msg = {"event": event_type, "data": payload}
+        for q in subs:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                pass
+
+    def subscribe(self, job_id: str) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.setdefault(job_id, []).append(q)
+        return q
+
+    def unsubscribe(self, job_id: str, q: queue.Queue) -> None:
+        with self._lock:
+            subs = self._subscribers.get(job_id)
+            if subs and q in subs:
+                subs.remove(q)
+
+    def list_jobs(self, limit: int = 25) -> List[Dict]:
+        with self._lock:
+            items = list(self._state_cache.values())
+        items.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+        summary = []
+        for s in items[:limit]:
+            summary.append({
+                "job_id": s["job_id"],
+                "filename": s.get("filename", ""),
+                "title": (s.get("options") or {}).get("title") or (s.get("analysis") or {}).get("suggested_title", ""),
+                "status": s.get("status", "uploaded"),
+                "completed_pages": s.get("completed_pages", 0),
+                "total_selected_pages": s.get("total_selected_pages", 0),
+                "total_pdf_pages": (s.get("analysis") or {}).get("total_pages", 0),
+                "doc_type": (s.get("analysis") or {}).get("doc_type", ""),
+                "created_at": s.get("created_at", 0),
+                "updated_at": s.get("updated_at", 0),
+                "result": {
+                    "file_size_bytes": s["result"]["file_size_bytes"],
+                    "chapter_count": s["result"]["chapter_count"],
+                    "word_count": s["result"]["word_count"],
+                } if s.get("result") else None,
+            })
+        return summary
+
+    def get_job(self, job_id: str) -> Dict:
+        with self._lock:
+            state = self._state_cache.get(job_id)
+            if not state:
+                raise KeyError(f"Job '{job_id}' not found.")
+            return json.loads(json.dumps(state))
+
+    def create_job_from_pdf(self, temp_pdf_path: Path, original_filename: str) -> Dict:
+        job_id = uuid.uuid4().hex[:12]
+        jdir = self._job_dir(job_id)
+        (jdir / "pages").mkdir(parents=True, exist_ok=True)
+        (jdir / "renders").mkdir(parents=True, exist_ok=True)
+        (jdir / "figures").mkdir(parents=True, exist_ok=True)
+
+        pdf_dest = jdir / "source.pdf"
+        shutil.move(str(temp_pdf_path), str(pdf_dest))
+
+        try:
+            analysis = analyze_pdf(pdf_dest, original_filename=original_filename)
+            raw_cover = render_page_image(pdf_dest, 1, dpi=160, max_dim=1600)
+            raw_cover.save(jdir / "cover_raw.jpg", "JPEG", quality=92, optimize=True, progressive=False)
+            trimmed = auto_trim_margins(raw_cover)
+            trimmed.save(jdir / "cover_crop.jpg", "JPEG", quality=92, optimize=True, progressive=False)
+            analysis["cover_raw_size"] = list(raw_cover.size)
+            analysis["cover_crop_size"] = list(trimmed.size)
+            analysis["cover_was_trimmed"] = trimmed.size != raw_cover.size
+        except Exception:
+            shutil.rmtree(jdir, ignore_errors=True)
+            raise
+
+        now = time.time()
+        default_lh = 1.56 if analysis["detected_language"] == "en" else 1.72
+        default_opts = ConvertOptions(
+            title=analysis["suggested_title"],
+            author=analysis["suggested_author"],
+            date=analysis["suggested_date"],
+            language=analysis["detected_language"] if analysis["detected_language"] in ("auto", "bn", "en", "bn+en") else "auto",
+            line_height=default_lh,
+        )
+        state = {
+            "job_id": job_id,
+            "filename": Path(original_filename).name,
+            "status": "uploaded",
+            "message": "",
+            "error": None,
+            "created_at": now,
+            "updated_at": now,
+            "started_at": None,
+            "finished_at": None,
+            "analysis": analysis,
+            "has_custom_cover": False,
+            "options": default_opts.sanitized_dict(),
+            "selected_pages": list(range(1, analysis["total_pages"] + 1)),
+            "completed_pages": 0,
+            "total_selected_pages": analysis["total_pages"],
+            "page_info": {},
+            "logs": [],
+            "result": None,
+            "epub_filename": safe_epub_filename(default_opts.title),
+        }
+        with self._lock:
+            self._state_cache[job_id] = state
+            self._write_meta(job_id, state)
+        return self.get_job(job_id)
+
+    def set_custom_cover(self, job_id: str, image_bytes: bytes) -> Dict:
+        jdir = self._job_dir(job_id)
+        with self._lock:
+            if job_id not in self._state_cache:
+                raise KeyError(f"Job '{job_id}' not found.")
+        import io
+        im = Image.open(io.BytesIO(image_bytes))
+        if im.mode in ("RGBA", "LA", "P"):
+            bg = Image.new("RGB", im.size, (255, 255, 255))
+            conv = im.convert("RGBA")
+            bg.paste(conv, mask=conv.split()[-1])
+            im = bg
+        else:
+            im = im.convert("RGB")
+        if max(im.size) > 1800:
+            im.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
+        out = jdir / "cover_custom.jpg"
+        im.save(out, "JPEG", quality=92, optimize=True, progressive=False)
+        with self._lock:
+            st = self._state_cache[job_id]
+            st["has_custom_cover"] = True
+            st["updated_at"] = time.time()
+            self._write_meta(job_id, st)
+        return {"width": im.width, "height": im.height}
+
+    def get_cover_path(self, job_id: str, cropped: bool = True, allow_custom: bool = True) -> Path:
+        jdir = self._job_dir(job_id)
+        if allow_custom and (jdir / "cover_custom.jpg").is_file():
+            return jdir / "cover_custom.jpg"
+        if cropped and (jdir / "cover_crop.jpg").is_file():
+            return jdir / "cover_crop.jpg"
+        p = jdir / "cover_raw.jpg"
+        if not p.is_file():
+            raise FileNotFoundError("Cover preview not available.")
+        return p
+
+    def get_page_image_path(self, job_id: str, page_num: int, dpi: int = 160) -> Path:
+        jdir = self._job_dir(job_id)
+        pdf_path = jdir / "source.pdf"
+        if not pdf_path.is_file():
+            raise FileNotFoundError("Source PDF not found.")
+        render_path = jdir / "renders" / f"page_{page_num:03d}.jpg"
+        if not render_path.is_file():
+            im = render_page_image(pdf_path, page_num, dpi=dpi, max_dim=1900)
+            render_path.parent.mkdir(parents=True, exist_ok=True)
+            im.save(render_path, "JPEG", quality=89, optimize=True, progressive=False)
+        return render_path
+
+    def start_job(self, job_id: str, options: ConvertOptions, force_reextract: bool = False) -> Dict:
+        jdir = self._job_dir(job_id)
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            if st.get("status") in ("running", "building"):
+                raise RuntimeError("This job is already running.")
+            total_pages = st["analysis"]["total_pages"]
+            selected = parse_page_range(options.page_range, total_pages)
+
+            # Pre-flight validation before spinning thread
+            if options.mode == "gemini" and not options.gemini_api_key.strip() and not self.gemini_transport:
+                raise ValueError("Please enter your Gemini API key for Gemini Vision OCR mode.")
+            if options.mode == "tesseract":
+                ts = get_tesseract_status()
+                if not ts["available"]:
+                    raise ValueError(
+                        "Tesseract OCR is not installed. Enter a Gemini API key or install Tesseract (with ben & eng data)."
+                    )
+
+            if force_reextract:
+                shutil.rmtree(jdir / "pages", ignore_errors=True)
+                shutil.rmtree(jdir / "figures", ignore_errors=True)
+                (jdir / "pages").mkdir(parents=True, exist_ok=True)
+                (jdir / "figures").mkdir(parents=True, exist_ok=True)
+                st["page_info"] = {}
+
+            now = time.time()
+            st["options"] = options.sanitized_dict()
+            st["selected_pages"] = selected
+            st["total_selected_pages"] = len(selected)
+            st["completed_pages"] = sum(
+                1 for p in selected
+                if (jdir / "pages" / f"page_{p:03d}.md").is_file() and str(p) in st.get("page_info", {})
+            )
+            st["status"] = "running"
+            st["error"] = None
+            st["message"] = "Preparing pages..."
+            st["started_at"] = now
+            st["finished_at"] = None
+            st["updated_at"] = now
+            st["logs"] = st.get("logs", [])[-40:] if not force_reextract else []
+            st["epub_filename"] = safe_epub_filename(options.title)
+            self._write_meta(job_id, st)
+
+            cancel_ev = threading.Event()
+            self._cancel_events[job_id] = cancel_ev
+            # Pass live options (with in-memory API key only; never written to disk)
+            live_options = options.model_copy(deep=True)
+            t = threading.Thread(
+                target=self._run_worker,
+                args=(job_id, live_options, selected, cancel_ev),
+                daemon=True,
+                name=f"puthipress-{job_id}",
+            )
+            self._threads[job_id] = t
+            t.start()
+        return self.get_job(job_id)
+
+    def cancel_job(self, job_id: str) -> Dict:
+        with self._lock:
+            if job_id not in self._state_cache:
+                raise KeyError(f"Job '{job_id}' not found.")
+            ev = self._cancel_events.get(job_id)
+            if ev:
+                ev.set()
+            st = self._state_cache[job_id]
+            if st["status"] == "running":
+                st["message"] = "Pausing after in-flight pages finish..."
+                st["updated_at"] = time.time()
+                self._write_meta(job_id, st)
+                self._emit(job_id, "status", {"status": st["status"], "message": st["message"]})
+        return self.get_job(job_id)
+
+    def delete_job(self, job_id: str) -> None:
+        jdir = self._job_dir(job_id)
+        with self._lock:
+            ev = self._cancel_events.pop(job_id, None)
+            if ev:
+                ev.set()
+            t = self._threads.pop(job_id, None)
+        if t and t.is_alive():
+            t.join(timeout=5.0)
+        with self._lock:
+            self._state_cache.pop(job_id, None)
+            self._subscribers.pop(job_id, None)
+        shutil.rmtree(jdir, ignore_errors=True)
+
+    def _append_log(self, job_id: str, text: str, level: str = "info") -> None:
+        entry = {"ts": round(time.time(), 2), "level": level, "text": text}
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                return
+            st.setdefault("logs", []).append(entry)
+            if len(st["logs"]) > 250:
+                st["logs"] = st["logs"][-250:]
+        self._emit(job_id, "log", entry)
+
+    def _resolve_page_engine(self, page_kind: str, options: ConvertOptions, has_gemini: bool, has_tess: bool) -> str:
+        if options.mode == "text":
+            return "text"
+        if options.mode == "gemini":
+            return "gemini"
+        if options.mode == "tesseract":
+            return "tesseract"
+        # Smart hybrid auto mode
+        if page_kind == "text":
+            return "text"
+        if page_kind == "blank":
+            return "blank"
+        # Scanned or legacy non-Unicode Bengali font -> needs OCR
+        if has_gemini:
+            return "gemini"
+        if has_tess:
+            return "tesseract"
+        raise RuntimeError(
+            "Scanned or legacy-encoded Bengali pages were detected, but neither a Gemini API key "
+            "nor offline Tesseract OCR is available. Add a Gemini API key or install Tesseract."
+        )
+
+    def _run_worker(
+        self,
+        job_id: str,
+        options: ConvertOptions,
+        selected: List[int],
+        cancel_ev: threading.Event,
+    ) -> None:
+        jdir = self._job_dir(job_id)
+        pdf_path = jdir / "source.pdf"
+        pages_dir = jdir / "pages"
+        renders_dir = jdir / "renders"
+        figures_dir = jdir / "figures"
+
+        try:
+            has_gemini = bool(options.gemini_api_key.strip()) or (self.gemini_transport is not None)
+            tess_status = get_tesseract_status()
+            has_tess = bool(tess_status["available"])
+
+            doc = fitz.open(str(pdf_path))
+            try:
+                page_kinds: Dict[int, str] = {}
+                for p in selected:
+                    kind, _ = classify_page(doc[p - 1])
+                    page_kinds[p] = kind
+
+                # Decide effective engine for each page
+                plan: List[Tuple[int, str]] = []
+                skipped_cover = False
+                for idx, p in enumerate(selected):
+                    if (
+                        idx == 0
+                        and p == 1
+                        and options.include_cover
+                        and len(selected) > 1
+                        and page_kinds[p] == "scanned"
+                    ):
+                        plan.append((p, "cover_skip"))
+                        skipped_cover = True
+                        continue
+                    eng = self._resolve_page_engine(page_kinds[p], options, has_gemini, has_tess)
+                    plan.append((p, eng))
+
+                if skipped_cover:
+                    self._append_log(job_id, "Page 1 detected as scanned cover art — embedded as book cover.")
+
+                has_any_text = any(eng == "text" for _, eng in plan)
+                profile = compute_document_profile(doc, [p for p, eng in plan if eng == "text"]) if has_any_text else {}
+
+                # Check cached pages (resume cleanly if page_XXX.md already matches chosen engine or user-edited)
+                with self._lock:
+                    existing_info = dict(self._state_cache[job_id].get("page_info", {}))
+
+                ocr_tasks: List[Tuple[int, str, Path]] = []
+                first_content_page = next((p for p, eng in plan if eng != "cover_skip"), selected[0])
+
+                for p, eng in plan:
+                    if cancel_ev.is_set():
+                        raise InterruptedError("Conversion paused by user.")
+                    md_path = pages_dir / f"page_{p:03d}.md"
+                    prev = existing_info.get(str(p))
+                    if md_path.is_file() and prev and (prev.get("edited") or prev.get("method") == eng):
+                        continue
+
+                    if eng == "cover_skip":
+                        md_path.write_text(f"<!-- PDF_PAGE: {p:03d} | BOOK_PAGE: NONE -->\n", encoding="utf-8")
+                        self._record_page(job_id, p, "cover_skip", "NONE", 0, None, False)
+                    elif eng == "blank":
+                        md_path.write_text(f"<!-- PDF_PAGE: {p:03d} | BOOK_PAGE: NONE -->\n", encoding="utf-8")
+                        self._record_page(job_id, p, "blank", "NONE", 0, None, False)
+                    elif eng == "text":
+                        md, bp, figs = extract_digital_page(
+                            doc=doc,
+                            pdf_page=p,
+                            profile=profile,
+                            figures_dir=figures_dir,
+                            strip_headers_footers=options.strip_headers_footers,
+                            extract_figures=options.extract_figures,
+                            auto_chapters=options.auto_chapters,
+                            link_footnotes=options.link_footnotes,
+                            first_selected_page=(p == first_content_page),
+                        )
+                        md_path.write_text(md, encoding="utf-8")
+                        wc = len(re.sub(r"<!--.*?-->", "", md).split())
+                        self._record_page(job_id, p, "text", bp, wc, None, False, len(figs))
+                    else:
+                        # Render page image safely on the main worker thread before parallel OCR
+                        img_path = renders_dir / f"page_{p:03d}.jpg"
+                        if not img_path.is_file():
+                            im = render_page_image(pdf_path, p, dpi=options.render_dpi, max_dim=1950)
+                            im.save(img_path, "JPEG", quality=90, optimize=True, progressive=False)
+                        ocr_tasks.append((p, eng, img_path))
+            finally:
+                doc.close()
+
+            # Execute OCR tasks concurrently
+            if ocr_tasks:
+                eff_workers = min(options.concurrency, len(ocr_tasks))
+                if all(e == "tesseract" for _, e, _ in ocr_tasks):
+                    eff_workers = min(eff_workers, 3)
+                eng_names = sorted({e.upper() for _, e, _ in ocr_tasks})
+                self._append_log(
+                    job_id,
+                    f"Running {' + '.join(eng_names)} OCR on {len(ocr_tasks)} page(s) ({eff_workers} worker{'s' if eff_workers > 1 else ''})...",
+                )
+
+                def process_one(task: Tuple[int, str, Path]) -> None:
+                    p, eng, img_path = task
+                    if cancel_ev.is_set():
+                        raise InterruptedError("Cancelled")
+                    md_path = pages_dir / f"page_{p:03d}.md"
+                    sim: Optional[float] = None
+                    flagged = False
+                    n_figs = 0
+                    if eng == "gemini":
+                        md, bp, figs = transcribe_page_gemini(
+                            image_path=img_path,
+                            pdf_page=p,
+                            figures_dir=figures_dir,
+                            api_key=options.gemini_api_key,
+                            model=options.gemini_model,
+                            language=options.language,
+                            verbatim=options.verbatim,
+                            extract_figures=options.extract_figures,
+                            strip_headers_footers=options.strip_headers_footers,
+                            link_footnotes=options.link_footnotes,
+                            cancel_event=cancel_ev,
+                            transport_fn=self.gemini_transport,
+                        )
+                        n_figs = len(figs)
+                        if options.crosscheck_tesseract and has_tess and not cancel_ev.is_set():
+                            try:
+                                chk = crosscheck_with_tesseract(img_path, md, language=options.language)
+                                sim = chk["similarity"]
+                                flagged = chk["flagged"]
+                                if flagged:
+                                    self._append_log(
+                                        job_id,
+                                        f"Page {p}: cross-check flagged for review (similarity {int(sim * 100)}%, char ratio {chk['char_ratio']}).",
+                                        level="warn",
+                                    )
+                            except Exception:
+                                pass
+                    else:
+                        md, bp = tesseract_page_to_markdown(
+                            image_path=img_path,
+                            pdf_page=p,
+                            language=options.language,
+                            strip_page_num=options.strip_headers_footers,
+                        )
+                    md_path.write_text(md, encoding="utf-8")
+                    wc = len(re.sub(r"<!--.*?-->", "", md).split())
+                    self._record_page(job_id, p, eng, bp, wc, sim, flagged, n_figs)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    futs = [pool.submit(process_one, t) for t in ocr_tasks]
+                    for fut in concurrent.futures.as_completed(futs):
+                        try:
+                            fut.result()
+                        except InterruptedError:
+                            cancel_ev.set()
+                        except Exception:
+                            cancel_ev.set()
+                            raise
+
+            if cancel_ev.is_set():
+                raise InterruptedError("Conversion paused by user. Cached pages were preserved — click Resume anytime.")
+
+            # Assemble EPUB 3 package
+            self._assemble(job_id, options, selected)
+
+        except InterruptedError as ie:
+            now = time.time()
+            with self._lock:
+                st = self._state_cache.get(job_id)
+                if st:
+                    st["status"] = "cancelled"
+                    st["message"] = str(ie)
+                    st["updated_at"] = now
+                    st["finished_at"] = now
+                    self._write_meta(job_id, st)
+            self._append_log(job_id, str(ie), level="warn")
+            self._emit(job_id, "done", self.get_job(job_id))
+        except Exception as exc:
+            now = time.time()
+            with self._lock:
+                st = self._state_cache.get(job_id)
+                if st:
+                    st["status"] = "error"
+                    st["error"] = str(exc)
+                    st["message"] = f"Failed: {exc}"
+                    st["updated_at"] = now
+                    st["finished_at"] = now
+                    self._write_meta(job_id, st)
+            self._append_log(job_id, f"Error: {exc}", level="error")
+            self._emit(job_id, "done", self.get_job(job_id))
+        finally:
+            with self._lock:
+                self._cancel_events.pop(job_id, None)
+                self._threads.pop(job_id, None)
+
+    def _record_page(
+        self,
+        job_id: str,
+        page_num: int,
+        method: str,
+        book_page: str,
+        word_count: int,
+        similarity: Optional[float],
+        flagged: bool,
+        figure_count: int = 0,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                return
+            st.setdefault("page_info", {})[str(page_num)] = {
+                "page": page_num,
+                "method": method,
+                "book_page": book_page,
+                "word_count": word_count,
+                "similarity": similarity,
+                "flagged": flagged,
+                "figure_count": figure_count,
+                "edited": False,
+            }
+            done = sum(1 for p in st["selected_pages"] if str(p) in st["page_info"])
+            st["completed_pages"] = done
+            st["updated_at"] = now
+            total = max(st["total_selected_pages"], 1)
+            st["message"] = f"Processed page {page_num} ({method.upper()})"
+            # Persist periodically and at final page to minimize disk churn on huge text PDFs
+            if done == total or method in ("gemini", "tesseract") or done % 10 == 0:
+                self._write_meta(job_id, st)
+            elapsed = max(0.05, now - (st.get("started_at") or now))
+            rate = done / elapsed
+            eta = round((total - done) / rate, 1) if rate > 0 and done < total else 0.0
+            payload = {
+                "page": page_num,
+                "method": method,
+                "book_page": book_page,
+                "word_count": word_count,
+                "similarity": similarity,
+                "flagged": flagged,
+                "figure_count": figure_count,
+                "completed_pages": done,
+                "total_selected_pages": total,
+                "elapsed_sec": round(elapsed, 1),
+                "eta_sec": eta,
+            }
+        self._emit(job_id, "progress", payload)
+
+    def _assemble(self, job_id: str, options: ConvertOptions, selected: List[int]) -> Dict:
+        jdir = self._job_dir(job_id)
+        with self._lock:
+            st = self._state_cache[job_id]
+            st["status"] = "building"
+            st["message"] = "Assembling EPUB 3 package & validating XML..."
+            st["updated_at"] = time.time()
+            self._write_meta(job_id, st)
+        self._emit(job_id, "status", {"status": "building", "message": "Assembling EPUB 3 package..."})
+
+        records: List[Tuple[int, str]] = []
+        pages_dir = jdir / "pages"
+        for p in selected:
+            mp = pages_dir / f"page_{p:03d}.md"
+            if mp.is_file():
+                records.append((p, mp.read_text(encoding="utf-8")))
+
+        cover_path: Optional[Path] = None
+        if options.include_cover:
+            try:
+                cover_path = self.get_cover_path(job_id, cropped=options.auto_crop_cover, allow_custom=True)
+            except FileNotFoundError:
+                cover_path = None
+
+        epub_name = safe_epub_filename(options.title)
+        out_epub = jdir / "book.epub"
+        result = build_epub_from_pages(
+            page_records=records,
+            figures_dir=jdir / "figures",
+            cover_path=cover_path,
+            build_dir=jdir / "build",
+            output_epub=out_epub,
+            options=options,
+        )
+        # Also mirror the completed book into the user-visible output/ directory
+        try:
+            shutil.copy2(out_epub, self.output_dir / epub_name)
+        except Exception:
+            pass
+
+        now = time.time()
+        with self._lock:
+            st = self._state_cache[job_id]
+            st["status"] = "completed"
+            st["message"] = "EPUB 3 ready."
+            st["error"] = None
+            st["result"] = result
+            st["epub_filename"] = epub_name
+            st["output_copy"] = str(self.output_dir / epub_name)
+            st["options"] = options.sanitized_dict()
+            st["finished_at"] = now
+            st["updated_at"] = now
+            self._write_meta(job_id, st)
+
+        self._append_log(
+            job_id,
+            f"Built {epub_name} — {result['chapter_count']} chapter(s), {result['word_count']:,} words, "
+            f"{result['footnote_count']} footnote(s), {result['figure_count']} figure(s).",
+            level="success",
+        )
+        final_state = self.get_job(job_id)
+        self._emit(job_id, "done", final_state)
+        return final_state
+
+    def get_page_markdown(self, job_id: str, page_num: int) -> Dict:
+        jdir = self._job_dir(job_id)
+        mp = jdir / "pages" / f"page_{page_num:03d}.md"
+        if not mp.is_file():
+            raise FileNotFoundError(f"Page {page_num} has not been extracted yet.")
+        with self._lock:
+            info = (self._state_cache.get(job_id) or {}).get("page_info", {}).get(str(page_num), {})
+        return {
+            "page": page_num,
+            "markdown": mp.read_text(encoding="utf-8"),
+            "info": info,
+        }
+
+    def update_page_markdown(self, job_id: str, page_num: int, markdown: str) -> Dict:
+        jdir = self._job_dir(job_id)
+        mp = jdir / "pages" / f"page_{page_num:03d}.md"
+        if not mp.is_file():
+            raise FileNotFoundError(f"Page {page_num} not found.")
+        clean_md = unicodedata.normalize("NFC", markdown)
+        mp.write_text(clean_md, encoding="utf-8")
+        wc = len(re.sub(r"<!--.*?-->", "", clean_md).split())
+        with self._lock:
+            st = self._state_cache[job_id]
+            entry = st.setdefault("page_info", {}).setdefault(str(page_num), {"page": page_num, "method": "edited"})
+            entry["word_count"] = wc
+            entry["edited"] = True
+            entry["flagged"] = False
+            st["updated_at"] = time.time()
+            self._write_meta(job_id, st)
+        return entry
+
+    def rebuild_job(self, job_id: str, new_options: Optional[ConvertOptions] = None) -> Dict:
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            if st.get("status") in ("running", "building"):
+                raise RuntimeError("Wait until the active conversion completes before rebuilding.")
+            opts = new_options if new_options is not None else ConvertOptions(**st["options"])
+            selected = list(st["selected_pages"])
+        return self._assemble(job_id, opts, selected)
+
+    def get_epub_path(self, job_id: str) -> Tuple[Path, str]:
+        jdir = self._job_dir(job_id)
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            fname = st.get("epub_filename", "book.epub")
+        p = jdir / "book.epub"
+        if not p.is_file():
+            raise FileNotFoundError("EPUB has not been built for this job yet.")
+        return p, fname
+
+    def resolve_preview_file(self, job_id: str, rel_path: str) -> Path:
+        oebps = (self._job_dir(job_id) / "build" / "OEBPS").resolve()
+        target = (oebps / rel_path).resolve()
+        if oebps not in target.parents or not target.is_file():
+            raise FileNotFoundError("Preview resource not found.")
+        return target

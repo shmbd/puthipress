@@ -1,0 +1,166 @@
+name: Build & Release (Windows + Linux)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version label (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Automated Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Tesseract (ben+eng) & Python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-ben tesseract-ocr-eng
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run pipeline tests
+        run: python tests/test_pipeline.py
+
+  build-windows:
+    name: Build Windows (.exe Installer + Portable ZIP)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve version string
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.event.inputs.release_tag }}" }
+          if (-not $tag) { $tag = "v1.0.0" }
+          $v = $tag.TrimStart("v")
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build PuthiPress.exe bundle
+        run: python build_desktop_exe.py
+      - name: Smoke-test PuthiPress.exe
+        run: python installer/smoke_test_binary.py dist/PuthiPress/PuthiPress.exe
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          Copy-Item README.md, LICENSE -Destination dist/PuthiPress/
+          Compress-Archive -Path dist/PuthiPress -DestinationPath "release_out/PuthiPress-${{ steps.ver.outputs.version }}-Windows-Portable.zip" -CompressionLevel Optimal
+      - name: Build Windows Setup Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\windows_installer.iss
+          Get-ChildItem release_out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release_out/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x86_64 (.tar.gz)
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve version string
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME:-v1.0.0}"
+          if [ "${{ github.ref_type }}" != "tag" ]; then TAG="${{ github.event.inputs.release_tag || 'v1.0.0' }}"; fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build PuthiPress Linux binary
+        run: python build_desktop_exe.py
+      - name: Smoke-test Linux binary
+        run: python installer/smoke_test_binary.py dist/PuthiPress/PuthiPress
+      - name: Package Linux tar.gz
+        run: |
+          mkdir -p release_out
+          cp README.md LICENSE puthipress/static/icon.png installer/install-desktop-entry.sh dist/PuthiPress/
+          chmod +x dist/PuthiPress/PuthiPress dist/PuthiPress/install-desktop-entry.sh
+          tar -C dist -czf "release_out/PuthiPress-${{ steps.ver.outputs.version }}-Linux-x86_64.tar.gz" PuthiPress
+          ls -lh release_out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release_out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Package lightweight cross-platform source ZIP
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          git archive --format=zip --prefix=puthipress/ -o "artifacts/PuthiPress-${VER}-CrossPlatform-Source.zip" HEAD
+          (cd artifacts && sha256sum PuthiPress-* > SHA256SUMS.txt)
+          ls -lh artifacts
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          cat > release_notes.md <<'EOF'
+          ## পুঁথিপ্রেস · PuthiPress
+
+          বাংলা ও ইংরেজি যেকোনো PDF (ডিজিটাল টেক্সট বা স্ক্যান করা বই) থেকে **EPUB 3** (+ EPUB 2 `toc.ncx`) ই-বুক তৈরির স্ট্যান্ডঅ্যালোন ডেস্কটপ/লোকাল ওয়েব স্টুডিও। **Windows ও Linux বাইনারি চালাতে আলাদা করে Python ইনস্টল করার প্রয়োজন নেই।**
+
+          ### ডাউনলোড
+          - **Windows ইনস্টলার (সবচেয়ে সহজ):** `PuthiPress-__VER__-Windows-Setup.exe` — ডাবল-ক্লিক করে ইনস্টল করুন (Start Menu ও ঐচ্ছিক Desktop শর্টকাটসহ)।
+          - **Windows পোর্টেবল:** `PuthiPress-__VER__-Windows-Portable.zip` — আনজিপ করে `PuthiPress.exe` চালান।
+          - **Linux (x86_64):** `PuthiPress-__VER__-Linux-x86_64.tar.gz` — আনপ্যাক করে `./PuthiPress` চালান (অ্যাপ মেনু আইকনের জন্য ভেতরে `./install-desktop-entry.sh` আছে)।
+          - **সোর্স প্যাকেজ (Windows/macOS/Linux + Python 3.10+):** `PuthiPress-__VER__-CrossPlatform-Source.zip`।
+
+          ### প্রথমবার চালানোর নোট
+          - **Windows SmartScreen:** এক্সিকিউটেবলটিতে পেইড কোড-সাইনিং সার্টিফিকেট না থাকায় প্রথমবার *"Windows protected your PC"* দেখালে **More info → Run anyway** নির্বাচন করুন।
+          - **অফলাইন OCR (ঐচ্ছিক):** ডিজিটাল PDF কোনো সেটআপ ছাড়াই সাথে সাথে কনভার্ট হয়। স্ক্যান PDF-এর জন্য UI-তে নিজের **Gemini API Key** দিন (সর্বোচ্চ বাংলা মান), অথবা সম্পূর্ণ অফলাইনে চালাতে চাইলে **Tesseract (`ben+eng`)** ইনস্টল করুন।
+          - তৈরি হওয়া EPUB ডাউনলোড বাটনের পাশাপাশি লোকালি সংরক্ষিত থাকে:
+            - Windows: `%LOCALAPPDATA%\PuthiPress\output`
+            - Linux: `~/.local/share/puthipress/output`
+          EOF
+          sed -i "s/__VER__/${VER}/g" release_notes.md
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" artifacts/* --clobber
+            gh release edit "${GITHUB_REF_NAME}" --notes-file release_notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" artifacts/* \
+              --title "PuthiPress ${GITHUB_REF_NAME} (Windows & Linux)" \
+              --notes-file release_notes.md
+          fi

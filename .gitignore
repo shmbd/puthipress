@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+dist/
+build/
+*.spec
+.pytest_cache/
+release_out/
