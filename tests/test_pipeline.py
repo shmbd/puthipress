@@ -21,7 +21,8 @@ from PIL import Image, ImageDraw
 
 from puthipress.job_manager import JobManager, safe_epub_filename
 from puthipress.models import ConvertOptions, parse_page_range
-from puthipress.ocr_tesseract import _looks_like_heading
+from puthipress.ocr_gemini import _is_gemini_3_or_newer, split_batch_response
+from puthipress.ocr_tesseract import _looks_like_heading, choose_tess_lang
 from puthipress.pdf_analyzer import has_legacy_bengali_encoding
 from puthipress.text_extractor import CHAPTER_TEXT_RE
 
@@ -356,6 +357,91 @@ def run_tests() -> None:
         assert dg2["status"] == "completed"
         assert call_count[0] == prev_calls, f"Expected cached resume (0 calls), got {call_count[0] - prev_calls}"
         print("  [PASS] Resumable cache skipped already-OCR'd pages (0 duplicate calls)")
+
+        # 5b. v1.0.1 checks: strict Bengali Tesseract refusal, Gemini 3+/4 detection, batch OCR & omission recovery
+        print("5b. Strict Bengali Tesseract check, Gemini 3+/4 & multi-page batch OCR recovery...")
+        eng_only_status = {"available": True, "languages": ["eng"], "has_ben": False, "has_eng": True}
+        for req_lang, strict_bn in [("bn", False), ("bn+en", False), ("auto", True)]:
+            try:
+                choose_tess_lang(req_lang, eng_only_status, strict_auto_bn=strict_bn)
+                raise AssertionError(f"Expected RuntimeError for {req_lang} (strict={strict_bn}) without ben")
+            except RuntimeError as e:
+                assert "ben.traineddata" in str(e), str(e)
+        assert choose_tess_lang("en", eng_only_status) == "eng"
+        assert choose_tess_lang("auto", {"available": True, "languages": ["ben", "eng"], "has_ben": True, "has_eng": True}) == "ben+eng"
+
+        for modern in ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-4-hydrogen", "gemini-4-carbon"]:
+            assert _is_gemini_3_or_newer(modern), f"Expected modern: {modern}"
+        for legacy in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-pro"]:
+            assert not _is_gemini_3_or_newer(legacy), f"Expected legacy: {legacy}"
+
+        parsed_delim = split_batch_response(
+            "<<<PUTHIPRESS_PAGE:2>>>\n<!-- PDF_PAGE: 002 | BOOK_PAGE: ১ -->\nকথা এক।\n\n"
+            "<<<PUTHIPRESS_PAGE:3>>>\n<!-- PDF_PAGE: 003 | BOOK_PAGE: ২ -->\nকথা দুই।",
+            [2, 3],
+        )
+        assert set(parsed_delim.keys()) == {2, 3} and "কথা এক" in parsed_delim[2] and "কথা দুই" in parsed_delim[3]
+        parsed_fallback = split_batch_response(
+            "<!-- PDF_PAGE: 002 | BOOK_PAGE: ১ -->\nঅংশ এক।\n\n<!-- PDF_PAGE: 003 | BOOK_PAGE: ২ -->\nঅংশ দুই।",
+            [2, 3],
+        )
+        assert set(parsed_fallback.keys()) == {2, 3}
+
+        batch_calls: list[tuple[list[int], str]] = []
+        single_recoveries: list[str] = []
+
+        def fake_gemini_batch(page_images, prompt: str, api_key: str, model: str, thinking_level: str = "minimal") -> str:
+            pnos = [p for p, _, _ in page_images]
+            batch_calls.append((pnos, thinking_level))
+            assert model == "gemini-3.5-flash-lite"
+            assert thinking_level == "low"
+            # Intentionally omit page 4 so automatic single-page recovery is exercised!
+            return (
+                "<<<PUTHIPRESS_PAGE:2>>>\n"
+                "<!-- PDF_PAGE: 002 | BOOK_PAGE: ১ -->\n\n"
+                "# প্রথম অধ্যায়\n\n"
+                "ব্যাচ রিকোয়েস্টের প্রথম পাতার পরিষ্কার বাংলা অনুচ্ছেদ।\n\n"
+                "<<<PUTHIPRESS_PAGE:3>>>\n"
+                "<!-- PDF_PAGE: 003 | BOOK_PAGE: ২ -->\n\n"
+                "ব্যাচ রিকোয়েস্টের দ্বিতীয় পাতার অনুচ্ছেদ।\n"
+            )
+
+        def fake_gemini_recovery(image_bytes: bytes, prompt: str, api_key: str, model: str, mime_type: str = "image/jpeg") -> str:
+            single_recoveries.append(prompt)
+            return (
+                "<!-- PDF_PAGE: 004 | BOOK_PAGE: ৩ -->\n\n"
+                "স্বয়ংক্রিয় রিকভারি হওয়া চতুর্থ পাতার সম্পূর্ণ বাংলা লেখা।\n"
+            )
+
+        bmgr = JobManager(
+            tmp / "bdata",
+            gemini_transport=fake_gemini_recovery,
+            gemini_batch_transport=fake_gemini_batch,
+        )
+        bpdf = tmp / "batch_syn.pdf"
+        make_scanned_pdf(bpdf, [cov_path, scan_p2, scan_p3, scan_p3])
+        jb = bmgr.create_job_from_pdf(bpdf, "batch_book.pdf")
+        bmgr.start_job(
+            jb["job_id"],
+            ConvertOptions(
+                title="ব্যাচ ওসিআর পরীক্ষা",
+                mode="gemini",
+                gemini_api_key="TEST_BATCH_SECRET",
+                gemini_model="gemini-3.5-flash-lite",
+                thinking_level="low",
+                batch_size=3,
+                concurrency=2,
+            ),
+        )
+        db = wait_job(bmgr, jb["job_id"])
+        assert db["status"] == "completed", db
+        assert len(batch_calls) == 1 and batch_calls[0] == ([2, 3, 4], "low"), f"Unexpected batch calls: {batch_calls}"
+        assert len(single_recoveries) == 1 and "page 4 " in single_recoveries[0], "Expected automatic single-page recovery for omitted page 4"
+        epub_b, _ = bmgr.get_epub_path(jb["job_id"])
+        with zipfile.ZipFile(epub_b) as zf:
+            all_b = "".join(zf.read(n).decode("utf-8") for n in zf.namelist() if n.endswith(".xhtml") and "sec_" in n)
+            assert "প্রথম পাতার" in all_b and "দ্বিতীয় পাতার" in all_b and "রিকভারি হওয়া চতুর্থ পাতার" in all_b
+        assert_epub_ok(epub_b, db["result"], "Gemini Batch OCR + Omission Recovery")
 
         # 6. FastAPI endpoint tests using Starlette/FastAPI HTTP via live localhost ephemeral thread
         print("6. FastAPI API integration (upload, cover, edit, rebuild, download, traversal guard)...")

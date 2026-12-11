@@ -1,10 +1,14 @@
 (() => {
   "use strict";
 
+  const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+  const CUSTOM_MODEL_VALUE = "__custom__";
+
   const $ = (id) => document.getElementById(id);
   const state = {
     lang: localStorage.getItem("puthipress_lang") || "bn",
     health: null,
+    liveGeminiModels: null,
     jobs: [],
     currentJob: null,
     eventSource: null,
@@ -37,7 +41,8 @@
       const k = el.getAttribute("data-i18n");
       el.textContent = t(k);
     });
-    renderModelsSelect($("opt-gemini-model").value || "gemini-2.5-flash");
+    const curSel = $("opt-gemini-model").value;
+    renderModelsSelect(curSel === CUSTOM_MODEL_VALUE ? CUSTOM_MODEL_VALUE : (curSel || DEFAULT_MODEL));
     updateModeUI();
     if (state.currentJob) {
       renderDiagnostics(state.currentJob);
@@ -69,6 +74,11 @@
     const m = Math.floor(s / 60);
     const rem = s % 60;
     return `${m}m ${rem}s`;
+  }
+
+  function fmtBatchLabel(val) {
+    const n = Math.max(1, Math.min(5, Number(val) || 3));
+    return n > 1 ? `${n} (≈${n}×)` : "1";
   }
 
   function showStage(name) {
@@ -107,7 +117,8 @@
       dot.classList.remove("ok", "warn");
       dot.classList.add(tess.available && tess.has_ben && tess.has_eng ? "ok" : "warn");
 
-      renderModelsSelect("gemini-2.5-flash");
+      const currentVal = $("opt-gemini-model").value;
+      renderModelsSelect(currentVal || DEFAULT_MODEL);
       renderSystemModal();
       updateModeUI();
     } catch (err) {
@@ -115,39 +126,125 @@
     }
   }
 
+  function getAvailableModels() {
+    if (state.liveGeminiModels && state.liveGeminiModels.length > 0) {
+      return state.liveGeminiModels;
+    }
+    if (state.health && state.health.gemini_models && state.health.gemini_models.length > 0) {
+      return state.health.gemini_models;
+    }
+    return [
+      { id: DEFAULT_MODEL, label: "Gemini 3.5 Flash-Lite", note_en: "Fast, low-cost & accurate", note_bn: "দ্রুত, কম খরচ ও নির্ভুল" },
+    ];
+  }
+
+  function resolveSelectedModel() {
+    const sel = $("opt-gemini-model").value;
+    if (sel === CUSTOM_MODEL_VALUE) {
+      return $("opt-gemini-custom-model").value.trim() || DEFAULT_MODEL;
+    }
+    return sel || DEFAULT_MODEL;
+  }
+
   function renderModelsSelect(selectedId) {
     const sel = $("opt-gemini-model");
-    const models = (state.health && state.health.gemini_models) || [
-      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", note_en: "Fast & accurate", note_bn: "দ্রুত ও নির্ভুল" },
-    ];
+    const customInput = $("opt-gemini-custom-model");
+    const models = getAvailableModels();
     sel.innerHTML = "";
     models.forEach((m) => {
       const opt = document.createElement("option");
       opt.value = m.id;
-      opt.textContent = m.label;
-      if (m.id === selectedId) opt.selected = true;
+      opt.textContent = m.label || m.id;
       sel.appendChild(opt);
     });
+    const customOpt = document.createElement("option");
+    customOpt.value = CUSTOM_MODEL_VALUE;
+    customOpt.textContent = t("opt_custom_model");
+    sel.appendChild(customOpt);
+
+    const hasPreset = models.some((m) => m.id === selectedId);
+    if (selectedId === CUSTOM_MODEL_VALUE) {
+      sel.value = CUSTOM_MODEL_VALUE;
+      customInput.classList.remove("hidden");
+    } else if (hasPreset) {
+      sel.value = selectedId;
+      customInput.classList.add("hidden");
+    } else if (selectedId) {
+      sel.value = CUSTOM_MODEL_VALUE;
+      customInput.value = selectedId;
+      customInput.classList.remove("hidden");
+    } else {
+      sel.value = models[0].id;
+      customInput.classList.add("hidden");
+    }
     updateModelNote();
   }
 
   function updateModelNote() {
     const id = $("opt-gemini-model").value;
-    const models = (state.health && state.health.gemini_models) || [];
-    const found = models.find((m) => m.id === id);
-    $("model-note").textContent = found ? (state.lang === "bn" ? found.note_bn : found.note_en) : "";
+    const customInput = $("opt-gemini-custom-model");
+    const isCustom = id === CUSTOM_MODEL_VALUE;
+    customInput.classList.toggle("hidden", !isCustom);
+    if (isCustom) {
+      $("model-note").textContent = state.lang === "bn"
+        ? "Google AI Studio-র যেকোনো সক্রিয় generateContent মডেল ID দিন।"
+        : "Enter any active Google AI Studio generateContent model ID.";
+      return;
+    }
+    const found = getAvailableModels().find((m) => m.id === id);
+    $("model-note").textContent = found ? (state.lang === "bn" ? (found.note_bn || found.id) : (found.note_en || found.id)) : "";
+  }
+
+  async function fetchLiveGeminiModels() {
+    const key = $("opt-gemini-key").value.trim();
+    if (!key) {
+      showToast(t("toast_enter_key_first"), 3600);
+      $("opt-gemini-key").focus();
+      return;
+    }
+    const btn = $("btn-fetch-models");
+    const prevModel = resolveSelectedModel();
+    btn.disabled = true;
+    btn.textContent = t("btn_fetching");
+    try {
+      const data = await apiJson("/api/gemini/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: key }),
+      });
+      const list = data.models || [];
+      if (list.length === 0) {
+        showToast("No compatible Gemini models returned for this API key.", 4000);
+        return;
+      }
+      state.liveGeminiModels = list;
+      const keep = list.some((m) => m.id === prevModel) ? prevModel : list[0].id;
+      renderModelsSelect(keep);
+      showToast(`${list.length}${t("toast_models_loaded")}`);
+    } catch (err) {
+      showToast(err.message, 4500);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = t("btn_fetch_models");
+    }
   }
 
   function renderSystemModal() {
     const h = state.health;
     if (!h) return;
     const tess = h.tesseract || {};
+    let tessText = "Not installed";
+    if (tess.available) {
+      tessText = tess.bundled
+        ? `${t("tess_bundled_label")}${tess.version ? ` · ${tess.version}` : ""}`
+        : (tess.version || "Installed (system)");
+    }
     const rows = [
       ["PuthiPress", `v${h.version}`],
       ["Bundled Noto Fonts", `${h.bundled_fonts} / 6 TTF`],
-      ["Offline Tesseract", tess.available ? (tess.version || "Installed") : "Not installed"],
-      ["Bengali pack (ben)", tess.has_ben ? "Available" : "Missing"],
-      ["English pack (eng)", tess.has_eng ? "Available" : "Missing"],
+      ["Offline Tesseract", tessText],
+      ["Bengali pack (ben)", tess.has_ben ? (tess.bundled ? "Bundled (tessdata_best)" : "Available") : "Missing"],
+      ["English pack (eng)", tess.has_eng ? (tess.bundled ? "Bundled" : "Available") : "Missing"],
       ["EPUBCheck CLI", h.epubcheck_available ? "Available (strict EPUB 3.2)" : "Optional (built-in XML validator active)"],
       ["Output folder", h.output_dir || "data/output"],
     ];
@@ -368,7 +465,11 @@
       $("opt-gemini-key").value = savedKey;
       $("opt-remember-key").checked = true;
     }
-    renderModelsSelect(o.gemini_model || "gemini-2.5-flash");
+    renderModelsSelect(o.gemini_model || DEFAULT_MODEL);
+    const bs = Math.max(1, Math.min(5, Number(o.batch_size || 3)));
+    $("opt-batch-size").value = String(bs);
+    $("val-batch-size").textContent = fmtBatchLabel(bs);
+    $("opt-thinking-level").value = ["minimal", "low", "medium"].includes(o.thinking_level) ? o.thinking_level : "minimal";
     $("opt-concurrency").value = String(o.concurrency || 3);
     $("val-concurrency").textContent = String(o.concurrency || 3);
     $("opt-crosscheck").checked = Boolean(o.crosscheck_tesseract);
@@ -420,9 +521,11 @@
       language: $("opt-language").value,
       mode: selectedMode(),
       gemini_api_key: key,
-      gemini_model: $("opt-gemini-model").value || "gemini-2.5-flash",
+      gemini_model: resolveSelectedModel(),
+      thinking_level: $("opt-thinking-level").value || "minimal",
+      batch_size: Math.max(1, Math.min(5, Number($("opt-batch-size").value || 3))),
       concurrency: Number($("opt-concurrency").value || 3),
-      render_dpi: 180,
+      render_dpi: 200,
       verbatim: $("opt-verbatim").checked,
       crosscheck_tesseract: $("opt-crosscheck").checked,
       page_range: $("opt-page-range").value.trim(),
@@ -918,11 +1021,15 @@
 
     document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", updateModeUI));
     $("opt-gemini-model").addEventListener("change", updateModelNote);
+    $("btn-fetch-models").addEventListener("click", fetchLiveGeminiModels);
     $("btn-toggle-key").addEventListener("click", () => {
       const k = $("opt-gemini-key");
       const show = k.type === "password";
       k.type = show ? "text" : "password";
       $("btn-toggle-key").textContent = show ? "Hide" : "Show";
+    });
+    $("opt-batch-size").addEventListener("input", (e) => {
+      $("val-batch-size").textContent = fmtBatchLabel(e.target.value);
     });
     $("opt-concurrency").addEventListener("input", (e) => {
       $("val-concurrency").textContent = e.target.value;

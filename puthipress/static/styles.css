@@ -706,9 +706,12 @@ html, body {
   display: flex;
   gap: 0;
 }
-.input-with-btn input {
+.input-with-btn input,
+.input-with-btn select {
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
+  min-width: 0;
+  flex: 1;
 }
 .icon-inline-btn {
   border: 1px solid var(--rule-strong);
@@ -719,8 +722,12 @@ html, body {
   font-size: 0.78rem;
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
-.icon-inline-btn:hover { color: var(--ink); }
+.icon-inline-btn:hover:not(:disabled) { color: var(--ink); }
+.icon-inline-btn:disabled { opacity: 0.5; cursor: wait; }
+.custom-model-input { margin-top: 6px; }
 
 .segmented {
   display: grid;

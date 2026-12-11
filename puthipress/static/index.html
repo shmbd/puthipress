@@ -202,24 +202,44 @@
                 </div>
                 <div class="field">
                   <label for="opt-gemini-model" data-i18n="lbl_gemini_model">মডেল</label>
-                  <select id="opt-gemini-model"></select>
+                  <div class="input-with-btn">
+                    <select id="opt-gemini-model"></select>
+                    <button type="button" id="btn-fetch-models" class="icon-inline-btn" data-i18n="btn_fetch_models">লোড</button>
+                  </div>
+                  <input type="text" id="opt-gemini-custom-model" class="custom-model-input hidden" placeholder="e.g. gemini-3.6-flash" autocomplete="off" aria-label="Custom Gemini model ID"/>
                   <p class="field-note" id="model-note"></p>
                 </div>
               </div>
 
-              <div class="field-row cols-2 align-end">
+              <div class="field-row cols-3 align-end">
+                <div class="field">
+                  <label for="opt-batch-size">
+                    <span data-i18n="lbl_batch_size">প্রতি রিকোয়েস্টে পাতা</span>:
+                    <strong id="val-batch-size">3 (≈3×)</strong>
+                  </label>
+                  <input type="range" id="opt-batch-size" min="1" max="5" step="1" value="3"/>
+                </div>
+                <div class="field">
+                  <label for="opt-thinking-level" data-i18n="lbl_thinking">থিংকিং লেভেল</label>
+                  <select id="opt-thinking-level">
+                    <option value="minimal" selected data-i18n="think_minimal">Minimal (দ্রুততম)</option>
+                    <option value="low" data-i18n="think_low">Low (জটিল ছক)</option>
+                    <option value="medium" data-i18n="think_medium">Medium (সর্বোচ্চ)</option>
+                  </select>
+                </div>
                 <div class="field">
                   <label for="opt-concurrency">
-                    <span data-i18n="lbl_concurrency">একসাথে পৃষ্ঠা প্রসেস (Workers)</span>:
+                    <span data-i18n="lbl_concurrency">প্যারালাল ওয়ার্কার</span>:
                     <strong id="val-concurrency">3</strong>
                   </label>
                   <input type="range" id="opt-concurrency" min="1" max="5" step="1" value="3"/>
                 </div>
-                <label class="check-row" id="row-crosscheck">
-                  <input type="checkbox" id="opt-crosscheck"/>
-                  <span data-i18n="opt_crosscheck">Tesseract দিয়ে স্বাধীন ক্রস-চেক</span>
-                </label>
               </div>
+
+              <label class="check-row" id="row-crosscheck">
+                <input type="checkbox" id="opt-crosscheck"/>
+                <span data-i18n="opt_crosscheck">Tesseract দিয়ে স্বাধীন ক্রস-চেক</span>
+              </label>
             </div>
 
             <div id="tess-warning" class="callout callout-warn hidden">

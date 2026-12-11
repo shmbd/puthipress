@@ -26,3 +26,9 @@ Third-Party Font Notice:
 The bundled Noto Serif and Noto Serif Bengali TrueType font files located in
 `puthipress/fonts/` are Copyright Google LLC and licensed under the
 SIL Open Font License, Version 1.1 (https://openfontlicense.org/).
+
+Third-Party OCR Engine Notice (Standalone Release Builds):
+Prebuilt Windows and Linux release archives bundle Tesseract OCR and official
+`ben.traineddata` (`tessdata_best`) and `eng.traineddata` (`tessdata_fast`)
+language models under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0).

@@ -8,7 +8,7 @@
 
 - **হাইব্রিড কনভার্সন ইঞ্জিন (`Smart Auto`)**
   - **ডিজিটাল ইউনিকোড PDF:** কোনো API key ছাড়াই সাথে সাথে অফলাইনে ফন্ট সাইজ, বোল্ড/ইটালিক, শিরোনাম, হেডার-ফুটার বাদ দেওয়া, ফুটনোট ও এমবেডেড ছবি আলাদা করে নেয়।
-  - **স্ক্যান করা PDF ও পুরোনো বিজয়/নন-ইউনিকোড PDF:** স্বয়ংক্রিয়ভাবে শনাক্ত করে **Gemini Vision AI** (নিজের API key দিলে — বাংলা যুক্তাক্ষর, ইটালিক, টেবিল, ফুটনোট, ২-কলাম নির্ঘণ্ট ও মানচিত্র অটো-ক্রপিংয়ে সর্বোচ্চ মান) অথবা **অফলাইন Tesseract OCR** (`ben+eng`)-এ রূপান্তর করে।
+  - **স্ক্যান করা PDF ও পুরোনো বিজয়/নন-ইউনিকোড PDF:** স্বয়ংক্রিয়ভাবে শনাক্ত করে **Gemini Vision AI** (নিজের API key দিলে — সক্রিয় `gemini-3.5-flash-lite` / `3.6-flash` / `3.8-flash` / `4-hydrogen` / `4-carbon` প্রিসেট, লাইভ **Fetch Models** বাটন, কাস্টম মডেল ID এবং **প্রতি রিকোয়েস্টে ১–৫ পাতা ব্যাচিং**) অথবা **বিল্ট-ইন অফলাইন Tesseract OCR** (`ben` `tessdata_best` + `eng`)-এ রূপান্তর করে।
 - **বিল্ট-ইন অফলাইন ফন্ট:** `Noto Serif` ও `Noto Serif Bengali` (মোট ৬টি TTF ফাইল) অ্যাপের ভেতরেই বান্ডেল করা আছে — তাই ইন্টারনেট ছাড়াই তৈরি EPUB-এ যুক্তাক্ষর ও ইংরেজি ইটালিক সুন্দরভাবে দেখাবে।
 - **পপ-আপ ফুটনোট ও ক্লিকেবল নির্ঘণ্ট:** EPUB 3 `noteref` / `footnote` পপ-আপ + রিটার্ন লিংক (`↩`), অদৃশ্য মুদ্রিত পৃষ্ঠা অ্যাংকর (`page-list`), এবং নির্ঘণ্ট/Index-এর পৃষ্ঠা নম্বরে অটো হাইপারলিংক।
 - **কভার অটো-ক্রপ ও রিপ্লেস:** প্রথম পৃষ্ঠার বাড়তি সাদা স্ক্যান মার্জিন নিজে থেকেই ছেঁটে দেয়; চাইলে নিজের কভার ছবিও আপলোড করা যাবে।
@@ -19,9 +19,9 @@
 
 ---
 
-## সরাসরি ডাউনলোড ও ইনস্টল (Python লাগবে না)
+## সরাসরি ডাউনলোড ও ইনস্টল (Python বা Tesseract আলাদা করে লাগবে না)
 
-**[GitHub Releases](https://github.com/shmbd/puthipress/releases/latest)** থেকে আপনার অপারেটিং সিস্টেম অনুযায়ী ফাইল নামিয়ে নিন:
+**[GitHub Releases](https://github.com/shmbd/puthipress/releases/latest)** থেকে আপনার অপারেটিং সিস্টেম অনুযায়ী ফাইল নামিয়ে নিন (`v1.0.1+` থেকে অফলাইন **Tesseract + বাংলা `tessdata_best` + ইংরেজি** প্যাকেজের ভেতরেই বান্ডেল করা আছে):
 
 - **Windows (সবচেয়ে সহজ):** `PuthiPress-*-Windows-Setup.exe` ডাউনলোড করে ডাবল-ক্লিক করে ইনস্টল করুন (Start Menu ও ঐচ্ছিক Desktop শর্টকাটসহ)।
   *(ইনস্টল ছাড়া চালাতে চাইলে `PuthiPress-*-Windows-Portable.zip` আনজিপ করে `PuthiPress.exe` খুলুন। প্রথমবার চালানোর সময় পেইড কোড-সাইনিং সার্টিফিকেট না থাকায় Windows SmartScreen পপ-আপ এলে **More info → Run anyway** চাপুন।)*
@@ -45,9 +45,11 @@
 
 ---
 
-## অফলাইন OCR (Tesseract) ইনস্টল — ঐচ্ছিক
+## অফলাইন OCR (Tesseract) ইনস্টল — শুধু সোর্স / macOS ব্যবহারকারীদের জন্য
 
-Gemini API key ব্যবহার করলে Tesseract বাধ্যতামূলক নয়। সম্পূর্ণ অফলাইনে স্ক্যান PDF পড়তে বা ডুয়াল ক্রস-চেক ব্যবহার করতে চাইলে ইনস্টল করুন:
+> **Windows ও Linux রিলিজ প্যাকেজে** Tesseract ও `ben`/`eng` ডাটা আগে থেকেই বান্ডেল করা আছে — আলাদা করে ইনস্টল করতে হবে না।
+
+সোর্স কোড থেকে চালালে অথবা macOS-এ সম্পূর্ণ অফলাইন OCR চাইলে ইনস্টল করুন:
 
 - **Windows:**
   ```powershell
@@ -75,8 +77,8 @@ Gemini API key ব্যবহার করলে Tesseract বাধ্যত�
 # ডিজিটাল টেক্সট PDF (অফলাইন)
 python cli.py book.pdf -o book.epub
 
-# স্ক্যান করা বাংলা PDF (Gemini Vision AI)
-python cli.py scanned_bn.pdf -o book.epub --mode gemini --lang bn --gemini-key "YOUR_KEY" --pages "1-20"
+# স্ক্যান করা বাংলা PDF (Gemini Vision AI — ৩ পাতা করে ব্যাচ)
+python cli.py scanned_bn.pdf -o book.epub --mode gemini --lang bn --gemini-key "YOUR_KEY" --model gemini-3.5-flash-lite --batch-size 3 --thinking minimal --pages "1-20"
 
 # স্ক্যান করা PDF (সম্পূর্ণ অফলাইন Tesseract)
 python cli.py scanned.pdf -o book.epub --mode tesseract --lang bn+en

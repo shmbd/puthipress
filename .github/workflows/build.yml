@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional version label (e.g. v1.0.0)"
+        description: "Optional version label (e.g. v1.0.1)"
         required: false
-        default: "v1.0.0"
+        default: "v1.0.1"
 
 permissions:
   contents: write
@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.event.inputs.release_tag }}" }
-          if (-not $tag) { $tag = "v1.0.0" }
+          if (-not $tag) { $tag = "v1.0.1" }
           $v = $tag.TrimStart("v")
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -56,8 +56,55 @@ jobs:
           pip install -r requirements.txt pyinstaller
       - name: Build PuthiPress.exe bundle
         run: python build_desktop_exe.py
-      - name: Smoke-test PuthiPress.exe
-        run: python installer/smoke_test_binary.py dist/PuthiPress/PuthiPress.exe
+      - name: Bundle offline Tesseract OCR (ben tessdata_best + eng)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            "C:\Program Files\Tesseract-OCR\tesseract.exe",
+            "C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"
+          )
+          $tessExe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $tessExe) {
+            $cmd = Get-Command tesseract -ErrorAction SilentlyContinue
+            if ($cmd) { $tessExe = $cmd.Source }
+          }
+          if (-not $tessExe) {
+            choco install tesseract -y --no-progress
+            $tessExe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $tessExe -or -not (Test-Path $tessExe)) {
+            throw "Could not locate installed tesseract.exe"
+          }
+          $tessSrc = Split-Path -Parent $tessExe
+          $dest = Join-Path (Resolve-Path "dist/PuthiPress").Path "tesseract"
+          $tdDest = Join-Path $dest "tessdata"
+          New-Item -ItemType Directory -Force -Path $tdDest | Out-Null
+          Copy-Item (Join-Path $tessSrc "tesseract.exe") -Destination $dest
+          Copy-Item (Join-Path $tessSrc "*.dll") -Destination $dest -ErrorAction SilentlyContinue
+          if (Test-Path (Join-Path $tessSrc "LICENSE")) {
+            Copy-Item (Join-Path $tessSrc "LICENSE") -Destination (Join-Path $dest "LICENSE.txt")
+          } elseif (Test-Path (Join-Path $tessSrc "doc\LICENSE")) {
+            Copy-Item (Join-Path $tessSrc "doc\LICENSE") -Destination (Join-Path $dest "LICENSE.txt")
+          } else {
+            "Tesseract OCR and tessdata language models are licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)." | Set-Content -Path (Join-Path $dest "LICENSE.txt") -Encoding UTF8
+          }
+          $benOut = Join-Path $tdDest "ben.traineddata"
+          $engOut = Join-Path $tdDest "eng.traineddata"
+          curl.exe -fsSL --retry 3 --retry-delay 3 "https://github.com/tesseract-ocr/tessdata_best/raw/main/ben.traineddata" -o $benOut
+          curl.exe -fsSL --retry 3 --retry-delay 3 "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata" -o $engOut
+          $benSize = (Get-Item $benOut).Length
+          $engSize = (Get-Item $engOut).Length
+          Write-Host "ben.traineddata: $benSize bytes | eng.traineddata: $engSize bytes"
+          if ($benSize -lt 8MB) { throw "ben.traineddata appears truncated ($benSize bytes)" }
+          if ($engSize -lt 3MB) { throw "eng.traineddata appears truncated ($engSize bytes)" }
+          Get-ChildItem $dest | Select-Object Name, Length | Format-Table -AutoSize
+      - name: Smoke-test PuthiPress.exe (with bundled bn+en OCR)
+        shell: pwsh
+        run: |
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notmatch 'Tesseract-OCR') }) -join ';'
+          Remove-Item Env:TESSDATA_PREFIX -ErrorAction SilentlyContinue
+          python installer/smoke_test_binary.py dist/PuthiPress/PuthiPress.exe --require-bundled-tesseract
       - name: Package Portable ZIP
         shell: pwsh
         run: |
@@ -90,8 +137,8 @@ jobs:
       - name: Resolve version string
         id: ver
         run: |
-          TAG="${GITHUB_REF_NAME:-v1.0.0}"
-          if [ "${{ github.ref_type }}" != "tag" ]; then TAG="${{ github.event.inputs.release_tag || 'v1.0.0' }}"; fi
+          TAG="${GITHUB_REF_NAME:-v1.0.1}"
+          if [ "${{ github.ref_type }}" != "tag" ]; then TAG="${{ github.event.inputs.release_tag || 'v1.0.1' }}"; fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Install dependencies & PyInstaller
@@ -100,13 +147,64 @@ jobs:
           pip install -r requirements.txt pyinstaller
       - name: Build PuthiPress Linux binary
         run: python build_desktop_exe.py
-      - name: Smoke-test Linux binary
-        run: python installer/smoke_test_binary.py dist/PuthiPress/PuthiPress
+      - name: Bundle offline Tesseract OCR (libs + ben tessdata_best + eng)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr
+          DEST="dist/PuthiPress/tesseract"
+          mkdir -p "${DEST}/lib" "${DEST}/tessdata"
+          cp /usr/bin/tesseract "${DEST}/tesseract"
+          chmod +x "${DEST}/tesseract"
+          python3 - <<'PY'
+          import os, re, shutil, subprocess
+          from pathlib import Path
+
+          lib_dir = Path("dist/PuthiPress/tesseract/lib")
+          skip_prefixes = (
+              "linux-vdso", "ld-linux", "libc.so", "libm.so", "libdl.so",
+              "librt.so", "libpthread.so", "libresolv.so", "libgcc_s.so",
+              "libstdc++.so", "libnss_",
+          )
+          out = subprocess.check_output(["ldd", "/usr/bin/tesseract"], text=True)
+          copied = 0
+          for line in out.splitlines():
+              m = re.search(r"(\S+)\s+=>\s+(/\S+)", line)
+              if not m:
+                  continue
+              soname, resolved = m.group(1), m.group(2)
+              if soname.startswith(skip_prefixes):
+                  continue
+              real_path = os.path.realpath(resolved)
+              if os.path.isfile(real_path):
+                  shutil.copy2(real_path, lib_dir / soname)
+                  copied += 1
+          print(f"Copied {copied} shared libraries into {lib_dir}")
+          PY
+          if [ -f /usr/share/doc/tesseract-ocr/copyright ]; then
+            cp /usr/share/doc/tesseract-ocr/copyright "${DEST}/LICENSE.txt"
+          else
+            echo "Tesseract OCR and tessdata models are licensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)." > "${DEST}/LICENSE.txt"
+          fi
+          curl -fsSL --retry 3 --retry-delay 3 "https://github.com/tesseract-ocr/tessdata_best/raw/main/ben.traineddata" -o "${DEST}/tessdata/ben.traineddata"
+          curl -fsSL --retry 3 --retry-delay 3 "https://github.com/tesseract-ocr/tessdata_fast/raw/main/eng.traineddata" -o "${DEST}/tessdata/eng.traineddata"
+          BEN_SIZE=$(stat -c%s "${DEST}/tessdata/ben.traineddata")
+          ENG_SIZE=$(stat -c%s "${DEST}/tessdata/eng.traineddata")
+          echo "ben.traineddata: ${BEN_SIZE} bytes | eng.traineddata: ${ENG_SIZE} bytes"
+          test "${BEN_SIZE}" -gt 8388608
+          test "${ENG_SIZE}" -gt 3145728
+          ls -lh "${DEST}" "${DEST}/tessdata"
+      - name: Remove system Tesseract & smoke-test self-contained Linux binary
+        run: |
+          sudo apt-get remove -y -qq tesseract-ocr
+          sudo apt-get autoremove -y -qq
+          unset TESSDATA_PREFIX || true
+          python installer/smoke_test_binary.py dist/PuthiPress/PuthiPress --require-bundled-tesseract
       - name: Package Linux tar.gz
         run: |
           mkdir -p release_out
           cp README.md LICENSE puthipress/static/icon.png installer/install-desktop-entry.sh dist/PuthiPress/
-          chmod +x dist/PuthiPress/PuthiPress dist/PuthiPress/install-desktop-entry.sh
+          chmod +x dist/PuthiPress/PuthiPress dist/PuthiPress/install-desktop-entry.sh dist/PuthiPress/tesseract/tesseract
           tar -C dist -czf "release_out/PuthiPress-${{ steps.ver.outputs.version }}-Linux-x86_64.tar.gz" PuthiPress
           ls -lh release_out
       - uses: actions/upload-artifact@v4
@@ -138,20 +236,28 @@ jobs:
         run: |
           VER="${GITHUB_REF_NAME#v}"
           cat > release_notes.md <<'EOF'
-          ## পুঁথিপ্রেস · PuthiPress
+          ## পুঁথিপ্রেস · PuthiPress v__VER__
 
-          বাংলা ও ইংরেজি যেকোনো PDF (ডিজিটাল টেক্সট বা স্ক্যান করা বই) থেকে **EPUB 3** (+ EPUB 2 `toc.ncx`) ই-বুক তৈরির স্ট্যান্ডঅ্যালোন ডেস্কটপ/লোকাল ওয়েব স্টুডিও। **Windows ও Linux বাইনারি চালাতে আলাদা করে Python ইনস্টল করার প্রয়োজন নেই।**
+          বাংলা ও ইংরেজি যেকোনো PDF (ডিজিটাল টেক্সট বা স্ক্যান করা বই) থেকে **EPUB 3** (+ EPUB 2 `toc.ncx`) ই-বুক তৈরির স্ট্যান্ডঅ্যালোন ডেস্কটপ/লোকাল ওয়েব স্টুডিও। **Windows ও Linux বাইনারিতে Python এবং অফলাইন Tesseract (`ben` `tessdata_best` + `eng`) — দুটোই আগে থেকে বান্ডেল করা আছে।**
+
+          ### এই ভার্সনে নতুন যা থাকছে (v__VER__)
+          - **জিরো-ইনস্টল অফলাইন বাংলা OCR:** Windows ও Linux প্যাকেজের ভেতরেই **Tesseract OCR**, উচ্চমানের **`ben.traineddata` (`tessdata_best`)**, এবং **`eng.traineddata` (`tessdata_fast`)** যুক্ত করা হয়েছে — আলাদা করে Tesseract বা বাংলা ল্যাঙ্গুয়েজ প্যাক নামাতে হবে না।
+          - **সাইলেন্ট ইংরেজি ফলব্যাক বাগ ফিক্স:** সিস্টেমে `ben.traineddata` না থাকলে আগে নীরবে ইংরেজিতে OCR হয়ে অদ্ভুত অক্ষর চলে আসত — এখন বাংলা/মিশ্র মোডে বাংলা ডাটা না থাকলে শুরুতেই পরিষ্কার সতর্কবার্তা দেবে, আর বান্ডেল করা ভার্সনকে সবসময় অগ্রাধিকার দেবে।
+          - **স্ক্যান ইমেজ প্রি-প্রসেসিং:** অফলাইন Tesseract চলার আগে পাতা গ্রেস্কেল Lanczos আপস্কেল, `autocontrast` ও হালকা শার্পেনিং করা হয়; অল্প টেক্সটের পাতা বাদ পড়লে স্বয়ংক্রিয়ভাবে `--psm 6` রিট্রাই করে।
+          - **আপডেটেড সক্রিয় Gemini মডেল + লাইভ লোড:** `gemini-3.5-flash-lite` (ডিফল্ট), `gemini-3.6-flash`, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`, `gemini-4-carbon` প্রিসেট যুক্ত হয়েছে; পাশে **Fetch / লোড** বাটন দিয়ে সরাসরি API key থেকে সক্রিয় মডেল আনা যাবে এবং **কাস্টম মডেল ID** লেখা যাবে।
+          - **মাল্টি-পেজ ব্যাচ OCR (কোটা ৩×–৫× সাশ্রয়):** Gemini Vision মোডে প্রতি API রিকোয়েস্টে **১–৫টি পাতা** একসাথে পাঠানো যায় (ডিফল্ট ৩) এবং কোনো পাতা বাদ পড়লে স্বয়ংক্রিয়ভাবে একক রিকোয়েস্টে রিট্রাই করে। সাথে `thinkingLevel` (`minimal` / `low` / `medium`) সেটিংস যোগ হয়েছে।
+          - **লাইভ প্রি-রেন্ডারিং অগ্রগতি:** বড় স্ক্যান PDF-এ OCR শুরু হওয়ার আগে পাতা ইমেজ রেন্ডার হওয়ার সময় রিয়েল-টাইমে `Rendering page X / N for OCR...` স্ট্যাটাস দেখাবে।
 
           ### ডাউনলোড
-          - **Windows ইনস্টলার (সবচেয়ে সহজ):** `PuthiPress-__VER__-Windows-Setup.exe` — ডাবল-ক্লিক করে ইনস্টল করুন (Start Menu ও ঐচ্ছিক Desktop শর্টকাটসহ)।
+          - **Windows ইনস্টলার (সবচেয়ে সহজ):** `PuthiPress-__VER__-Windows-Setup.exe` — ডাবল-ক্লিক করে ইনস্টল করুন (`v1.0.0` থাকলে সরাসরি ওপর দিয়ে আপগ্রেড হবে)।
           - **Windows পোর্টেবল:** `PuthiPress-__VER__-Windows-Portable.zip` — আনজিপ করে `PuthiPress.exe` চালান।
           - **Linux (x86_64):** `PuthiPress-__VER__-Linux-x86_64.tar.gz` — আনপ্যাক করে `./PuthiPress` চালান (অ্যাপ মেনু আইকনের জন্য ভেতরে `./install-desktop-entry.sh` আছে)।
           - **সোর্স প্যাকেজ (Windows/macOS/Linux + Python 3.10+):** `PuthiPress-__VER__-CrossPlatform-Source.zip`।
 
-          ### প্রথমবার চালানোর নোট
+          ### নোট
           - **Windows SmartScreen:** এক্সিকিউটেবলটিতে পেইড কোড-সাইনিং সার্টিফিকেট না থাকায় প্রথমবার *"Windows protected your PC"* দেখালে **More info → Run anyway** নির্বাচন করুন।
-          - **অফলাইন OCR (ঐচ্ছিক):** ডিজিটাল PDF কোনো সেটআপ ছাড়াই সাথে সাথে কনভার্ট হয়। স্ক্যান PDF-এর জন্য UI-তে নিজের **Gemini API Key** দিন (সর্বোচ্চ বাংলা মান), অথবা সম্পূর্ণ অফলাইনে চালাতে চাইলে **Tesseract (`ben+eng`)** ইনস্টল করুন।
-          - তৈরি হওয়া EPUB ডাউনলোড বাটনের পাশাপাশি লোকালি সংরক্ষিত থাকে:
+          - **`v1.0.0` থেকে আপগ্রেড করলে:** আগে যোগ করা কোনো বইতে ইংরেজি হিজিবিজি ক্যাশ হয়ে থাকলে বইটি খুলে **সেটিংস → “নতুন করে সব পাতা পড়ুন”** চাপুন।
+          - তৈরি হওয়া EPUB ডাউনলোডের পাশাপাশি লোকালি সংরক্ষিত থাকে:
             - Windows: `%LOCALAPPDATA%\PuthiPress\output`
             - Linux: `~/.local/share/puthipress/output`
           EOF
@@ -161,6 +267,6 @@ jobs:
             gh release edit "${GITHUB_REF_NAME}" --notes-file release_notes.md
           else
             gh release create "${GITHUB_REF_NAME}" artifacts/* \
-              --title "PuthiPress ${GITHUB_REF_NAME} (Windows & Linux)" \
+              --title "PuthiPress ${GITHUB_REF_NAME} (Windows & Linux — Bundled Bangla OCR)" \
               --notes-file release_notes.md
           fi

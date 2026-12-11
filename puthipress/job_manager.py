@@ -20,8 +20,8 @@ from PIL import Image
 
 from .epub_builder import build_epub_from_pages
 from .models import ConvertOptions, parse_page_range
-from .ocr_gemini import transcribe_page_gemini
-from .ocr_tesseract import crosscheck_with_tesseract, get_tesseract_status, tesseract_page_to_markdown
+from .ocr_gemini import transcribe_batch_gemini
+from .ocr_tesseract import choose_tess_lang, crosscheck_with_tesseract, get_tesseract_status, tesseract_page_to_markdown
 from .pdf_analyzer import analyze_pdf, auto_trim_margins, classify_page, render_page_image
 from .text_extractor import compute_document_profile, extract_digital_page
 
@@ -38,13 +38,19 @@ def safe_epub_filename(title: str) -> str:
 
 
 class JobManager:
-    def __init__(self, data_dir: Path, gemini_transport: Optional[Callable[..., str]] = None):
+    def __init__(
+        self,
+        data_dir: Path,
+        gemini_transport: Optional[Callable[..., str]] = None,
+        gemini_batch_transport: Optional[Callable[..., str]] = None,
+    ):
         self.data_dir = Path(data_dir)
         self.jobs_dir = self.data_dir / "jobs"
         self.output_dir = self.data_dir / "output"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.gemini_transport = gemini_transport
+        self.gemini_batch_transport = gemini_batch_transport
 
         self._lock = threading.RLock()
         self._cancel_events: Dict[str, threading.Event] = {}
@@ -257,14 +263,32 @@ class JobManager:
             selected = parse_page_range(options.page_range, total_pages)
 
             # Pre-flight validation before spinning thread
-            if options.mode == "gemini" and not options.gemini_api_key.strip() and not self.gemini_transport:
+            has_gemini = (
+                bool(options.gemini_api_key.strip())
+                or (self.gemini_transport is not None)
+                or (self.gemini_batch_transport is not None)
+            )
+            if options.mode == "gemini" and not has_gemini:
                 raise ValueError("Please enter your Gemini API key for Gemini Vision OCR mode.")
-            if options.mode == "tesseract":
+            needs_tess = options.mode == "tesseract" or (
+                options.mode == "auto"
+                and not has_gemini
+                and st["analysis"]["doc_type"] in ("scanned", "legacy_encoding")
+            )
+            if needs_tess:
                 ts = get_tesseract_status()
                 if not ts["available"]:
                     raise ValueError(
                         "Tesseract OCR is not installed. Enter a Gemini API key or install Tesseract (with ben & eng data)."
                     )
+                strict_auto_bn = (
+                    st["analysis"]["doc_type"] == "legacy_encoding"
+                    or st["analysis"]["detected_language"] in ("bn", "bn+en")
+                )
+                try:
+                    choose_tess_lang(options.language, ts, strict_auto_bn=strict_auto_bn)
+                except RuntimeError as e:
+                    raise ValueError(str(e)) from e
 
             if force_reextract:
                 shutil.rmtree(jdir / "pages", ignore_errors=True)
@@ -381,9 +405,19 @@ class JobManager:
         figures_dir = jdir / "figures"
 
         try:
-            has_gemini = bool(options.gemini_api_key.strip()) or (self.gemini_transport is not None)
+            has_gemini = (
+                bool(options.gemini_api_key.strip())
+                or (self.gemini_transport is not None)
+                or (self.gemini_batch_transport is not None)
+            )
             tess_status = get_tesseract_status()
             has_tess = bool(tess_status["available"])
+            with self._lock:
+                analysis_snap = dict(self._state_cache[job_id].get("analysis") or {})
+            strict_auto_bn = (
+                analysis_snap.get("doc_type") == "legacy_encoding"
+                or analysis_snap.get("detected_language") in ("bn", "bn+en")
+            )
 
             doc = fitz.open(str(pdf_path))
             try:
@@ -422,13 +456,35 @@ class JobManager:
                 ocr_tasks: List[Tuple[int, str, Path]] = []
                 first_content_page = next((p for p, eng in plan if eng != "cover_skip"), selected[0])
 
+                def _is_cached(pno: int, engine: str) -> bool:
+                    mdp = pages_dir / f"page_{pno:03d}.md"
+                    prev_entry = existing_info.get(str(pno))
+                    return mdp.is_file() and bool(prev_entry) and (
+                        bool(prev_entry.get("edited")) or prev_entry.get("method") == engine
+                    )
+
+                pages_to_render = sum(
+                    1
+                    for p, eng in plan
+                    if eng in ("gemini", "tesseract")
+                    and not _is_cached(p, eng)
+                    and not (renders_dir / f"page_{p:03d}.jpg").is_file()
+                )
+                rendered_count = 0
+                render_t0 = time.monotonic()
+                last_status_emit = 0.0
+                if pages_to_render > 0:
+                    init_msg = f"Rendering page 1 / {pages_to_render} for OCR..."
+                    with self._lock:
+                        self._state_cache[job_id]["message"] = init_msg
+                    self._emit(job_id, "status", {"status": "running", "message": init_msg})
+
                 for p, eng in plan:
                     if cancel_ev.is_set():
                         raise InterruptedError("Conversion paused by user.")
-                    md_path = pages_dir / f"page_{p:03d}.md"
-                    prev = existing_info.get(str(p))
-                    if md_path.is_file() and prev and (prev.get("edited") or prev.get("method") == eng):
+                    if _is_cached(p, eng):
                         continue
+                    md_path = pages_dir / f"page_{p:03d}.md"
 
                     if eng == "cover_skip":
                         md_path.write_text(f"<!-- PDF_PAGE: {p:03d} | BOOK_PAGE: NONE -->\n", encoding="utf-8")
@@ -457,48 +513,75 @@ class JobManager:
                         if not img_path.is_file():
                             im = render_page_image(pdf_path, p, dpi=options.render_dpi, max_dim=1950)
                             im.save(img_path, "JPEG", quality=90, optimize=True, progressive=False)
+                            rendered_count += 1
+                            now_m = time.monotonic()
+                            if (
+                                rendered_count == 1
+                                or rendered_count == pages_to_render
+                                or (now_m - last_status_emit) >= 0.25
+                            ):
+                                last_status_emit = now_m
+                                rmsg = f"Rendering page {rendered_count} / {pages_to_render} for OCR..."
+                                with self._lock:
+                                    self._state_cache[job_id]["message"] = rmsg
+                                self._emit(job_id, "status", {"status": "running", "message": rmsg})
                         ocr_tasks.append((p, eng, img_path))
+
+                if rendered_count > 0:
+                    self._append_log(
+                        job_id,
+                        f"Prepared {rendered_count} scanned page image(s) in {time.monotonic() - render_t0:.1f}s.",
+                    )
             finally:
                 doc.close()
 
-            # Execute OCR tasks concurrently
-            if ocr_tasks:
-                eff_workers = min(options.concurrency, len(ocr_tasks))
-                if all(e == "tesseract" for _, e, _ in ocr_tasks):
-                    eff_workers = min(eff_workers, 3)
-                eng_names = sorted({e.upper() for _, e, _ in ocr_tasks})
+            # Execute OCR tasks concurrently (Gemini in quota-saving multi-page batches; Tesseract bounded to <=3)
+            gemini_tasks = [(p, img_path) for p, eng, img_path in ocr_tasks if eng == "gemini"]
+            tess_tasks = [(p, img_path) for p, eng, img_path in ocr_tasks if eng == "tesseract"]
+
+            if gemini_tasks:
+                eff_bsize = (
+                    1
+                    if (self.gemini_transport is not None and self.gemini_batch_transport is None)
+                    else max(1, min(5, int(options.batch_size)))
+                )
+                batches = [gemini_tasks[i : i + eff_bsize] for i in range(0, len(gemini_tasks), eff_bsize)]
+                eff_workers = min(options.concurrency, len(batches))
                 self._append_log(
                     job_id,
-                    f"Running {' + '.join(eng_names)} OCR on {len(ocr_tasks)} page(s) ({eff_workers} worker{'s' if eff_workers > 1 else ''})...",
+                    f"Running GEMINI OCR ({options.gemini_model}, thinking={options.thinking_level}) on "
+                    f"{len(gemini_tasks)} page(s) in {len(batches)} batch(es) of up to {eff_bsize} "
+                    f"({eff_workers} worker{'s' if eff_workers > 1 else ''})...",
                 )
 
-                def process_one(task: Tuple[int, str, Path]) -> None:
-                    p, eng, img_path = task
+                def process_gemini_batch(batch: List[Tuple[int, Path]]) -> None:
                     if cancel_ev.is_set():
                         raise InterruptedError("Cancelled")
-                    md_path = pages_dir / f"page_{p:03d}.md"
-                    sim: Optional[float] = None
-                    flagged = False
-                    n_figs = 0
-                    if eng == "gemini":
-                        md, bp, figs = transcribe_page_gemini(
-                            image_path=img_path,
-                            pdf_page=p,
-                            figures_dir=figures_dir,
-                            api_key=options.gemini_api_key,
-                            model=options.gemini_model,
-                            language=options.language,
-                            verbatim=options.verbatim,
-                            extract_figures=options.extract_figures,
-                            strip_headers_footers=options.strip_headers_footers,
-                            link_footnotes=options.link_footnotes,
-                            cancel_event=cancel_ev,
-                            transport_fn=self.gemini_transport,
-                        )
-                        n_figs = len(figs)
+                    results = transcribe_batch_gemini(
+                        page_items=batch,
+                        figures_dir=figures_dir,
+                        api_key=options.gemini_api_key,
+                        model=options.gemini_model,
+                        thinking_level=options.thinking_level,
+                        language=options.language,
+                        verbatim=options.verbatim,
+                        extract_figures=options.extract_figures,
+                        strip_headers_footers=options.strip_headers_footers,
+                        link_footnotes=options.link_footnotes,
+                        cancel_event=cancel_ev,
+                        transport_fn=self.gemini_transport,
+                        batch_transport_fn=self.gemini_batch_transport,
+                    )
+                    img_lookup = dict(batch)
+                    for p, _ in batch:
+                        if cancel_ev.is_set():
+                            raise InterruptedError("Cancelled")
+                        md, bp, figs = results[p]
+                        sim: Optional[float] = None
+                        flagged = False
                         if options.crosscheck_tesseract and has_tess and not cancel_ev.is_set():
                             try:
-                                chk = crosscheck_with_tesseract(img_path, md, language=options.language)
+                                chk = crosscheck_with_tesseract(img_lookup[p], md, language=options.language)
                                 sim = chk["similarity"]
                                 flagged = chk["flagged"]
                                 if flagged:
@@ -509,19 +592,54 @@ class JobManager:
                                     )
                             except Exception:
                                 pass
-                    else:
-                        md, bp = tesseract_page_to_markdown(
-                            image_path=img_path,
-                            pdf_page=p,
-                            language=options.language,
-                            strip_page_num=options.strip_headers_footers,
-                        )
-                    md_path.write_text(md, encoding="utf-8")
-                    wc = len(re.sub(r"<!--.*?-->", "", md).split())
-                    self._record_page(job_id, p, eng, bp, wc, sim, flagged, n_figs)
+                        (pages_dir / f"page_{p:03d}.md").write_text(md, encoding="utf-8")
+                        wc = len(re.sub(r"<!--.*?-->", "", md).split())
+                        self._record_page(job_id, p, "gemini", bp, wc, sim, flagged, len(figs))
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
-                    futs = [pool.submit(process_one, t) for t in ocr_tasks]
+                    futs = [pool.submit(process_gemini_batch, b) for b in batches]
+                    for fut in concurrent.futures.as_completed(futs):
+                        try:
+                            fut.result()
+                        except InterruptedError:
+                            cancel_ev.set()
+                        except Exception:
+                            cancel_ev.set()
+                            raise
+
+            if tess_tasks and not cancel_ev.is_set():
+                tess_lang = choose_tess_lang(options.language, tess_status, strict_auto_bn=strict_auto_bn)
+                if not tess_status.get("has_ben"):
+                    self._append_log(
+                        job_id,
+                        "Warning: Bengali Tesseract data (ben.traineddata) is missing — running with English-only OCR. "
+                        "If this book is in Bengali, use the bundled PuthiPress release or install ben.traineddata.",
+                        level="warn",
+                    )
+                eff_workers = min(options.concurrency, 3, len(tess_tasks))
+                src_label = "bundled" if tess_status.get("bundled") else "system"
+                self._append_log(
+                    job_id,
+                    f"Running TESSERACT OCR ({src_label}, lang={tess_lang}) on {len(tess_tasks)} page(s) "
+                    f"({eff_workers} worker{'s' if eff_workers > 1 else ''})...",
+                )
+
+                def process_tess_one(task: Tuple[int, Path]) -> None:
+                    p, img_path = task
+                    if cancel_ev.is_set():
+                        raise InterruptedError("Cancelled")
+                    md, bp = tesseract_page_to_markdown(
+                        image_path=img_path,
+                        pdf_page=p,
+                        language=options.language,
+                        strip_page_num=options.strip_headers_footers,
+                    )
+                    (pages_dir / f"page_{p:03d}.md").write_text(md, encoding="utf-8")
+                    wc = len(re.sub(r"<!--.*?-->", "", md).split())
+                    self._record_page(job_id, p, "tesseract", bp, wc, None, False, 0)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    futs = [pool.submit(process_tess_one, t) for t in tess_tasks]
                     for fut in concurrent.futures.as_completed(futs):
                         try:
                             fut.result()

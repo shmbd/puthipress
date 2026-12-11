@@ -19,7 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .epub_builder import FONTS_DIR, FONT_FILES
 from .job_manager import JobManager
-from .models import ConvertOptions, DEFAULT_GEMINI_MODELS, PageUpdateRequest, RebuildRequest
+from .models import ConvertOptions, DEFAULT_GEMINI_MODELS, GeminiModelsRequest, PageUpdateRequest, RebuildRequest
+from .ocr_gemini import list_gemini_models
 from .ocr_tesseract import get_tesseract_status
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -31,9 +32,14 @@ MAX_COVER_BYTES = 20 * 1024 * 1024    # 20 MB
 def create_app(
     data_dir: Optional[Path] = None,
     gemini_transport: Optional[Callable[..., str]] = None,
+    gemini_batch_transport: Optional[Callable[..., str]] = None,
 ) -> FastAPI:
     root_data = Path(data_dir) if data_dir else (PACKAGE_DIR.parent / "data")
-    manager = JobManager(root_data, gemini_transport=gemini_transport)
+    manager = JobManager(
+        root_data,
+        gemini_transport=gemini_transport,
+        gemini_batch_transport=gemini_batch_transport,
+    )
 
     app = FastAPI(title="PuthiPress — PDF to EPUB 3 Studio", version=__version__)
     app.state.manager = manager
@@ -59,6 +65,14 @@ def create_app(
             "gemini_models": DEFAULT_GEMINI_MODELS,
             "output_dir": str(manager.output_dir),
         }
+
+    @app.post("/api/gemini/models")
+    def fetch_gemini_models(req: GeminiModelsRequest) -> dict:
+        try:
+            models = list_gemini_models(req.api_key)
+            return {"models": models}
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.get("/api/jobs")
     def list_jobs() -> dict:

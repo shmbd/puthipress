@@ -1,4 +1,6 @@
-"""Cross-platform offline Tesseract OCR integration and independent similarity cross-check."""
+"""Cross-platform offline Tesseract OCR integration with bundled binary/tessdata discovery,
+Bengali-safe strict language validation, image upscaling/contrast preprocessing, and
+independent Vision OCR similarity cross-checking."""
 
 from __future__ import annotations
 
@@ -8,58 +10,146 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from PIL import Image, ImageFilter, ImageOps
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+def _candidate_bundled_dirs() -> List[Path]:
+    dirs: List[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        dirs.append(exe_dir / "tesseract")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            dirs.append(Path(meipass) / "tesseract")
+    dirs.append(PACKAGE_DIR / "tesseract")
+    dirs.append(PACKAGE_DIR.parent / "tesseract")
+    return dirs
+
+
+def find_tesseract_runtime() -> Tuple[Optional[str], Optional[str], Optional[str], bool]:
+    """Return (binary_path, tessdata_dir, lib_dir, is_bundled).
+    Prefers the self-contained bundled Tesseract directory when present so an incomplete
+    system installation (e.g. English-only winget Tesseract) never shadows bundled Bengali data."""
+    exe_name = "tesseract.exe" if platform.system() == "Windows" else "tesseract"
+    for bdir in _candidate_bundled_dirs():
+        bin_path = bdir / exe_name
+        if bin_path.is_file():
+            td = bdir / "tessdata"
+            ld = bdir / "lib"
+            return (
+                str(bin_path),
+                str(td) if td.is_dir() else None,
+                str(ld) if ld.is_dir() else None,
+                True,
+            )
+
+    found = shutil.which("tesseract")
+    if not found:
+        candidates: List[Path] = []
+        sys_name = platform.system()
+        if sys_name == "Windows":
+            for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+                base = os.environ.get(env_key)
+                if base:
+                    candidates.append(Path(base) / "Tesseract-OCR" / "tesseract.exe")
+                    candidates.append(Path(base) / "Programs" / "Tesseract-OCR" / "tesseract.exe")
+        elif sys_name == "Darwin":
+            candidates.extend([
+                Path("/opt/homebrew/bin/tesseract"),
+                Path("/usr/local/bin/tesseract"),
+            ])
+        for c in candidates:
+            if c.is_file():
+                found = str(c)
+                break
+
+    if not found:
+        return None, None, None, False
+
+    # Allow standalone bundled tessdata folder alongside source package if present
+    tessdata_override: Optional[str] = None
+    for bdir in _candidate_bundled_dirs():
+        td = bdir / "tessdata"
+        if td.is_dir() and any(td.glob("*.traineddata")):
+            tessdata_override = str(td)
+            break
+    if not tessdata_override and platform.system() == "Windows":
+        sibling_td = Path(found).resolve().parent / "tessdata"
+        if sibling_td.is_dir():
+            tessdata_override = str(sibling_td)
+
+    return found, tessdata_override, None, False
+
 
 def find_tesseract_binary() -> Optional[str]:
-    """Locate tesseract across PATH and common Windows/macOS installation folders."""
-    found = shutil.which("tesseract")
-    if found:
-        return found
+    binary, _, _, _ = find_tesseract_runtime()
+    return binary
 
-    candidates: List[Path] = []
-    sys_name = platform.system()
-    if sys_name == "Windows":
-        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-            base = os.environ.get(env_key)
-            if base:
-                candidates.append(Path(base) / "Tesseract-OCR" / "tesseract.exe")
-                candidates.append(Path(base) / "Programs" / "Tesseract-OCR" / "tesseract.exe")
-    elif sys_name == "Darwin":
-        candidates.extend([
-            Path("/opt/homebrew/bin/tesseract"),
-            Path("/usr/local/bin/tesseract"),
-        ])
 
-    for c in candidates:
-        if c.is_file():
-            return str(c)
-    return None
+def _build_tess_env(tessdata_dir: Optional[str], lib_dir: Optional[str], binary_path: str) -> Dict[str, str]:
+    env = os.environ.copy()
+    env["OMP_THREAD_LIMIT"] = "1"
+    if tessdata_dir:
+        env["TESSDATA_PREFIX"] = tessdata_dir
+    if lib_dir:
+        sys_name = platform.system()
+        if sys_name == "Linux":
+            prev = env.get("LD_LIBRARY_PATH_ORIG", "") if getattr(sys, "frozen", False) else env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev}" if prev else lib_dir
+        elif sys_name == "Darwin":
+            prev = env.get("DYLD_LIBRARY_PATH", "")
+            env["DYLD_LIBRARY_PATH"] = f"{lib_dir}:{prev}" if prev else lib_dir
+    if platform.system() == "Windows":
+        bdir = str(Path(binary_path).resolve().parent)
+        prev_path = env.get("PATH", "")
+        env["PATH"] = f"{bdir};{prev_path}" if prev_path else bdir
+    return env
+
+
+def _subprocess_kwargs() -> Dict:
+    kwargs: Dict = {}
+    if platform.system() == "Windows" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return kwargs
 
 
 def get_tesseract_status() -> Dict:
-    binary = find_tesseract_binary()
+    binary, tessdata_dir, lib_dir, is_bundled = find_tesseract_runtime()
     if not binary:
         return {
             "available": False,
+            "bundled": False,
             "path": None,
+            "tessdata_dir": None,
             "version": None,
             "languages": [],
             "has_ben": False,
             "has_eng": False,
         }
+    env = _build_tess_env(tessdata_dir, lib_dir, binary)
+    extra = _subprocess_kwargs()
     version = None
     langs: List[str] = []
     try:
-        v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=6)
+        v = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=8, env=env, **extra)
         if v.returncode == 0 and v.stdout:
             version = v.stdout.splitlines()[0].strip()
     except Exception:
         pass
     try:
-        lp = subprocess.run([binary, "--list-langs"], capture_output=True, text=True, timeout=6)
+        cmd = [binary]
+        if tessdata_dir:
+            cmd.extend(["--tessdata-dir", tessdata_dir])
+        cmd.append("--list-langs")
+        lp = subprocess.run(cmd, capture_output=True, text=True, timeout=8, env=env, **extra)
         if lp.returncode == 0:
             for line in lp.stdout.splitlines()[1:]:
                 code = line.strip()
@@ -69,7 +159,9 @@ def get_tesseract_status() -> Dict:
         pass
     return {
         "available": True,
+        "bundled": is_bundled,
         "path": binary,
+        "tessdata_dir": tessdata_dir,
         "version": version,
         "languages": langs,
         "has_ben": "ben" in langs,
@@ -77,53 +169,134 @@ def get_tesseract_status() -> Dict:
     }
 
 
-def choose_tess_lang(requested: str, status: Dict) -> str:
-    has_ben = status.get("has_ben", False)
-    has_eng = status.get("has_eng", False)
+def choose_tess_lang(requested: str, status: Dict, strict_auto_bn: bool = False) -> str:
+    """Resolve Tesseract -l flag without EVER silently falling back to English for Bengali text."""
+    has_ben = bool(status.get("has_ben", False))
+    has_eng = bool(status.get("has_eng", False))
+
     if requested == "bn":
         if has_ben and has_eng:
             return "ben+eng"
         if has_ben:
             return "ben"
-    elif requested == "en":
-        if has_eng:
-            return "eng"
-    else:
+        raise RuntimeError(
+            "Bengali OCR language pack (ben.traineddata) is missing. "
+            "Install ben.traineddata (or download the all-in-one PuthiPress release) so Bengali text is not misread as English."
+        )
+
+    if requested == "bn+en":
         if has_ben and has_eng:
             return "ben+eng"
-        if has_ben:
-            return "ben"
+        if not has_ben:
+            raise RuntimeError(
+                "Bengali OCR language pack (ben.traineddata) is missing for bilingual (bn+en) OCR. "
+                "Install ben.traineddata or switch language to English if the book contains only English."
+            )
+        return "ben"
+
+    if requested == "en":
         if has_eng:
             return "eng"
-    langs = status.get("languages") or []
-    if langs:
-        return langs[0]
+        raise RuntimeError("English OCR language pack (eng.traineddata) is missing in Tesseract.")
+
+    # Auto mode
+    if has_ben and has_eng:
+        return "ben+eng"
+    if strict_auto_bn and not has_ben:
+        raise RuntimeError(
+            "Bengali OCR language pack (ben.traineddata) is missing. "
+            "Install ben.traineddata or set Language explicitly to English if this is an English-only PDF."
+        )
+    if has_ben:
+        return "ben"
+    if has_eng:
+        return "eng"
     raise RuntimeError("Tesseract is installed, but no OCR language packs (ben / eng) were found.")
 
 
-def run_tesseract_raw(image_path: Path, language: str = "auto", timeout_sec: int = 90) -> str:
-    """Run Tesseract CLI and return NFC Unicode text."""
-    status = get_tesseract_status()
-    if not status["available"] or not status["path"]:
-        raise RuntimeError(
-            "Offline Tesseract OCR is not installed on this computer. "
-            "Add a Gemini API key for AI Vision OCR, or install Tesseract with 'ben' and 'eng' language packs."
-        )
-    lang_flag = choose_tess_lang(language, status)
-    env = os.environ.copy()
-    env["OMP_THREAD_LIMIT"] = "1"
+def _preprocess_for_ocr(image_path: Path, out_png: Path) -> Path:
+    """Enhance resolution and stroke crispness for small/soft Bengali & English scans."""
+    im = Image.open(image_path).convert("L")
+    w, h = im.size
+    target_h = 2200
+    max_dim = 2800
+    if h < target_h and max(w, h) < max_dim:
+        scale = min(2.2, target_h / max(h, 1), max_dim / max(w, h, 1))
+        if scale > 1.08:
+            im = im.resize((int(round(w * scale)), int(round(h * scale))), Image.Resampling.LANCZOS)
+    im = ImageOps.autocontrast(im, cutoff=1)
+    im = im.filter(ImageFilter.UnsharpMask(radius=1.1, percent=105, threshold=4))
+    im.save(out_png, "PNG")
+    return out_png
+
+
+def _exec_tesseract(
+    binary: str,
+    tessdata_dir: Optional[str],
+    env: Dict[str, str],
+    image_path: Path,
+    lang_flag: str,
+    psm: int,
+    timeout_sec: int,
+) -> str:
+    cmd = [binary]
+    if tessdata_dir:
+        cmd.extend(["--tessdata-dir", tessdata_dir])
+    cmd.extend([str(image_path), "stdout", "-l", lang_flag, "--psm", str(psm), "--oem", "1"])
     proc = subprocess.run(
-        [status["path"], str(image_path), "stdout", "-l", lang_flag, "--psm", "3", "--oem", "1"],
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout_sec,
         env=env,
+        **_subprocess_kwargs(),
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"Tesseract failed (exit {proc.returncode}): {proc.stderr.strip()[:200]}")
+        raise RuntimeError(f"Tesseract failed (exit {proc.returncode}): {proc.stderr.strip()[:220]}")
     return unicodedata.normalize("NFC", proc.stdout or "")
+
+
+def _count_real_letters(text: str) -> int:
+    return len(re.findall(r"[\u0980-\u09FFA-Za-z]", text))
+
+
+def run_tesseract_raw(
+    image_path: Path,
+    language: str = "auto",
+    timeout_sec: int = 120,
+    preprocess: bool = True,
+) -> str:
+    """Run Tesseract CLI and return NFC Unicode text, retrying with PSM 6 if PSM 3 drops sparse pages."""
+    binary, tessdata_dir, lib_dir, _ = find_tesseract_runtime()
+    status = get_tesseract_status()
+    if not status["available"] or not binary:
+        raise RuntimeError(
+            "Offline Tesseract OCR is not available. "
+            "Add a Gemini API key for AI Vision OCR, or install PuthiPress v1.0.1+ with bundled Tesseract."
+        )
+    lang_flag = choose_tess_lang(language, status)
+    env = _build_tess_env(tessdata_dir, lib_dir, binary)
+
+    tmp_path: Optional[Path] = None
+    target_img = image_path
+    try:
+        if preprocess:
+            tf = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+            tmp_path = Path(tf.name)
+            tf.close()
+            target_img = _preprocess_for_ocr(image_path, tmp_path)
+
+        text_psm3 = _exec_tesseract(binary, tessdata_dir, env, target_img, lang_flag, psm=3, timeout_sec=timeout_sec)
+        if _count_real_letters(text_psm3) >= 18:
+            return text_psm3
+        # Sparse pages (dedications, short headings, poems) occasionally yield empty output under PSM 3
+        text_psm6 = _exec_tesseract(binary, tessdata_dir, env, target_img, lang_flag, psm=6, timeout_sec=timeout_sec)
+        return text_psm6 if _count_real_letters(text_psm6) > _count_real_letters(text_psm3) else text_psm3
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _is_standalone_page_number(line: str) -> bool:
@@ -157,14 +330,12 @@ def tesseract_page_to_markdown(
     language: str = "auto",
     strip_page_num: bool = True,
 ) -> Tuple[str, str]:
-    """OCR a scanned image via Tesseract and structure paragraphs, page number, and obvious headings.
-    Returns (markdown_text, book_page_label)."""
-    raw = run_tesseract_raw(image_path, language=language).replace("\r\n", "\n")
+    """OCR a scanned image via Tesseract and structure paragraphs, page number, and obvious headings."""
+    raw = run_tesseract_raw(image_path, language=language, preprocess=True).replace("\r\n", "\n")
     raw = raw.replace("\x0c", "").strip()
     lines = raw.split("\n")
 
     book_page = "NONE"
-    # Detect bottom or top standalone printed page numeral
     non_empty_idx = [i for i, l in enumerate(lines) if l.strip()]
     if strip_page_num and non_empty_idx:
         last_i = non_empty_idx[-1]
@@ -178,7 +349,6 @@ def tesseract_page_to_markdown(
             book_page = lines[first_i].strip(" -–—[]()|।.")
             lines[first_i] = ""
 
-    # Group visual lines into paragraphs separated by blank lines
     raw_paras: List[List[str]] = []
     buf: List[str] = []
     for ln in lines:
@@ -187,7 +357,6 @@ def tesseract_page_to_markdown(
                 raw_paras.append(buf)
                 buf = []
         else:
-            # Fix common Tesseract vertical-bar confusion for Bengali danda (।)
             cleaned_ln = ln.rstrip()
             if re.search(r"[\u0980-\u09FF]", cleaned_ln):
                 cleaned_ln = re.sub(r"([\u0980-\u09FF’”'\"\)])\|", r"\1।", cleaned_ln)
@@ -205,7 +374,6 @@ def tesseract_page_to_markdown(
             if not joined:
                 joined = t
             elif joined.endswith("-") and not joined.endswith(" -") and re.match(r"^[a-z]", t):
-                # Rejoin Latin soft wrap hyphen
                 joined = joined[:-1] + t
             elif joined.endswith("-") and not joined.endswith(" -") and re.match(r"^[\u0980-\u09FF]", t):
                 joined = joined + t
@@ -241,7 +409,7 @@ def _normalize_compare(text: str) -> str:
 
 def crosscheck_with_tesseract(image_path: Path, vision_md: str, language: str = "auto") -> Dict:
     """Compare an AI Vision Markdown page against an independent Tesseract pass to spot dropped lines."""
-    tess_text = run_tesseract_raw(image_path, language=language)
+    tess_text = run_tesseract_raw(image_path, language=language, preprocess=False)
     v_norm = _normalize_compare(vision_md)
     t_norm = _normalize_compare(tess_text)
     v_chars = len(v_norm.replace(" ", ""))
