@@ -1,10 +1,13 @@
-"""Background conversion manager with disk-backed resumable page cache, cooperative cancel,
-live SSE progress streaming, optional Tesseract cross-checking, and instant EPUB rebuild."""
+"""Background conversion manager with disk-backed resumable page cache, zero-bloat streaming
+rendering, ZIP-backed EPUB preview, cooperative cancel, live SSE progress streaming,
+manual page recovery editing, optional Tesseract cross-checking, and storage cleanup."""
 
 from __future__ import annotations
 
 import concurrent.futures
+import io
 import json
+import mimetypes
 import queue
 import re
 import shutil
@@ -12,6 +15,7 @@ import threading
 import time
 import unicodedata
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -23,6 +27,13 @@ from .models import ConvertOptions, parse_page_range
 from .ocr_gemini import transcribe_batch_gemini
 from .ocr_tesseract import choose_tess_lang, crosscheck_with_tesseract, get_tesseract_status, tesseract_page_to_markdown
 from .pdf_analyzer import analyze_pdf, auto_trim_margins, classify_page, render_page_image
+from .storage_config import (
+    get_drive_root,
+    is_on_system_drive,
+    list_available_drives,
+    sweep_temp_dir,
+    validate_writable_dir,
+)
 from .text_extractor import compute_document_profile, extract_digital_page
 
 JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
@@ -37,18 +48,36 @@ def safe_epub_filename(title: str) -> str:
     return f"{cleaned[:120]}.epub"
 
 
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    if not path.is_dir():
+        return 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
 class JobManager:
     def __init__(
         self,
         data_dir: Path,
+        output_dir: Optional[Path] = None,
         gemini_transport: Optional[Callable[..., str]] = None,
         gemini_batch_transport: Optional[Callable[..., str]] = None,
     ):
-        self.data_dir = Path(data_dir)
+        self.data_dir = Path(data_dir).resolve()
         self.jobs_dir = self.data_dir / "jobs"
-        self.output_dir = self.data_dir / "output"
+        self.output_dir = Path(output_dir).resolve() if output_dir else (self.data_dir / "output")
+        self.tmp_dir = self.data_dir / ".tmp"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        sweep_temp_dir(self.tmp_dir)
+
         self.gemini_transport = gemini_transport
         self.gemini_batch_transport = gemini_batch_transport
 
@@ -79,8 +108,9 @@ class JobManager:
                 # Interrupted jobs from a prior app shutdown become resumable cancelled jobs
                 if state.get("status") in ("running", "building"):
                     state["status"] = "cancelled"
-                    state["message"] = "Previous session ended before completion. Click Resume to continue from cached pages."
+                    state["message"] = "Previous session ended before completion. Resume or edit pages manually."
                     self._write_meta(d.name, state)
+                state["source_removed"] = not (d / "source.pdf").is_file()
                 self._state_cache[d.name] = state
             except Exception:
                 continue
@@ -113,6 +143,10 @@ class JobManager:
             if subs and q in subs:
                 subs.remove(q)
 
+    def has_active_jobs(self) -> bool:
+        with self._lock:
+            return any(s.get("status") in ("running", "building") for s in self._state_cache.values())
+
     def list_jobs(self, limit: int = 25) -> List[Dict]:
         with self._lock:
             items = list(self._state_cache.values())
@@ -128,6 +162,7 @@ class JobManager:
                 "total_selected_pages": s.get("total_selected_pages", 0),
                 "total_pdf_pages": (s.get("analysis") or {}).get("total_pages", 0),
                 "doc_type": (s.get("analysis") or {}).get("doc_type", ""),
+                "source_removed": bool(s.get("source_removed", False)),
                 "created_at": s.get("created_at", 0),
                 "updated_at": s.get("updated_at", 0),
                 "result": {
@@ -149,7 +184,6 @@ class JobManager:
         job_id = uuid.uuid4().hex[:12]
         jdir = self._job_dir(job_id)
         (jdir / "pages").mkdir(parents=True, exist_ok=True)
-        (jdir / "renders").mkdir(parents=True, exist_ok=True)
         (jdir / "figures").mkdir(parents=True, exist_ok=True)
 
         pdf_dest = jdir / "source.pdf"
@@ -189,6 +223,8 @@ class JobManager:
             "finished_at": None,
             "analysis": analysis,
             "has_custom_cover": False,
+            "source_removed": False,
+            "output_copy": None,
             "options": default_opts.sanitized_dict(),
             "selected_pages": list(range(1, analysis["total_pages"] + 1)),
             "completed_pages": 0,
@@ -208,7 +244,6 @@ class JobManager:
         with self._lock:
             if job_id not in self._state_cache:
                 raise KeyError(f"Job '{job_id}' not found.")
-        import io
         im = Image.open(io.BytesIO(image_bytes))
         if im.mode in ("RGBA", "LA", "P"):
             bg = Image.new("RGB", im.size, (255, 255, 255))
@@ -239,17 +274,29 @@ class JobManager:
             raise FileNotFoundError("Cover preview not available.")
         return p
 
-    def get_page_image_path(self, job_id: str, page_num: int, dpi: int = 160) -> Path:
+    def render_page_image_bytes(self, job_id: str, page_num: int, dpi: int = 160) -> bytes:
+        """Render a single PDF scan page directly into memory for the Proofreader (0 bytes cached to disk)."""
         jdir = self._job_dir(job_id)
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            total_pages = int((st.get("analysis") or {}).get("total_pages", 0))
+        if page_num < 1 or (total_pages and page_num > total_pages):
+            raise ValueError(f"Page {page_num} is out of range (1-{total_pages}).")
+
         pdf_path = jdir / "source.pdf"
-        if not pdf_path.is_file():
-            raise FileNotFoundError("Source PDF not found.")
-        render_path = jdir / "renders" / f"page_{page_num:03d}.jpg"
-        if not render_path.is_file():
+        if pdf_path.is_file():
             im = render_page_image(pdf_path, page_num, dpi=dpi, max_dim=1900)
-            render_path.parent.mkdir(parents=True, exist_ok=True)
-            im.save(render_path, "JPEG", quality=89, optimize=True, progressive=False)
-        return render_path
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=88, optimize=True, progressive=False)
+            return buf.getvalue()
+
+        # Fallback if an older v1.0.x job still has a legacy renders file
+        legacy = jdir / "renders" / f"page_{page_num:03d}.jpg"
+        if legacy.is_file():
+            return legacy.read_bytes()
+        raise FileNotFoundError("Original PDF copy was removed to save disk space.")
 
     def start_job(self, job_id: str, options: ConvertOptions, force_reextract: bool = False) -> Dict:
         jdir = self._job_dir(job_id)
@@ -261,6 +308,15 @@ class JobManager:
                 raise RuntimeError("This job is already running.")
             total_pages = st["analysis"]["total_pages"]
             selected = parse_page_range(options.page_range, total_pages)
+
+            if not (jdir / "source.pdf").is_file():
+                raise ValueError(
+                    "The source PDF copy for this job was removed to save disk space. "
+                    "Upload the PDF again or edit existing pages manually."
+                )
+
+            if (options.output_dir or "").strip():
+                validate_writable_dir(options.output_dir)
 
             # Pre-flight validation before spinning thread
             has_gemini = (
@@ -293,6 +349,7 @@ class JobManager:
             if force_reextract:
                 shutil.rmtree(jdir / "pages", ignore_errors=True)
                 shutil.rmtree(jdir / "figures", ignore_errors=True)
+                shutil.rmtree(jdir / "renders", ignore_errors=True)
                 (jdir / "pages").mkdir(parents=True, exist_ok=True)
                 (jdir / "figures").mkdir(parents=True, exist_ok=True)
                 st["page_info"] = {}
@@ -401,7 +458,6 @@ class JobManager:
         jdir = self._job_dir(job_id)
         pdf_path = jdir / "source.pdf"
         pages_dir = jdir / "pages"
-        renders_dir = jdir / "renders"
         figures_dir = jdir / "figures"
 
         try:
@@ -453,7 +509,7 @@ class JobManager:
                 with self._lock:
                     existing_info = dict(self._state_cache[job_id].get("page_info", {}))
 
-                ocr_tasks: List[Tuple[int, str, Path]] = []
+                ocr_tasks: List[Tuple[int, str]] = []
                 first_content_page = next((p for p, eng in plan if eng != "cover_skip"), selected[0])
 
                 def _is_cached(pno: int, engine: str) -> bool:
@@ -462,22 +518,6 @@ class JobManager:
                     return mdp.is_file() and bool(prev_entry) and (
                         bool(prev_entry.get("edited")) or prev_entry.get("method") == engine
                     )
-
-                pages_to_render = sum(
-                    1
-                    for p, eng in plan
-                    if eng in ("gemini", "tesseract")
-                    and not _is_cached(p, eng)
-                    and not (renders_dir / f"page_{p:03d}.jpg").is_file()
-                )
-                rendered_count = 0
-                render_t0 = time.monotonic()
-                last_status_emit = 0.0
-                if pages_to_render > 0:
-                    init_msg = f"Rendering page 1 / {pages_to_render} for OCR..."
-                    with self._lock:
-                        self._state_cache[job_id]["message"] = init_msg
-                    self._emit(job_id, "status", {"status": "running", "message": init_msg})
 
                 for p, eng in plan:
                     if cancel_ev.is_set():
@@ -508,93 +548,92 @@ class JobManager:
                         wc = len(re.sub(r"<!--.*?-->", "", md).split())
                         self._record_page(job_id, p, "text", bp, wc, None, False, len(figs))
                     else:
-                        # Render page image safely on the main worker thread before parallel OCR
-                        img_path = renders_dir / f"page_{p:03d}.jpg"
-                        if not img_path.is_file():
-                            im = render_page_image(pdf_path, p, dpi=options.render_dpi, max_dim=1950)
-                            im.save(img_path, "JPEG", quality=90, optimize=True, progressive=False)
-                            rendered_count += 1
-                            now_m = time.monotonic()
-                            if (
-                                rendered_count == 1
-                                or rendered_count == pages_to_render
-                                or (now_m - last_status_emit) >= 0.25
-                            ):
-                                last_status_emit = now_m
-                                rmsg = f"Rendering page {rendered_count} / {pages_to_render} for OCR..."
-                                with self._lock:
-                                    self._state_cache[job_id]["message"] = rmsg
-                                self._emit(job_id, "status", {"status": "running", "message": rmsg})
-                        ocr_tasks.append((p, eng, img_path))
-
-                if rendered_count > 0:
-                    self._append_log(
-                        job_id,
-                        f"Prepared {rendered_count} scanned page image(s) in {time.monotonic() - render_t0:.1f}s.",
-                    )
+                        # Defer rendering until worker picks up this page/batch (zero permanent renders/ disk bloat)
+                        ocr_tasks.append((p, eng))
             finally:
                 doc.close()
 
-            # Execute OCR tasks concurrently (Gemini in quota-saving multi-page batches; Tesseract bounded to <=3)
-            gemini_tasks = [(p, img_path) for p, eng, img_path in ocr_tasks if eng == "gemini"]
-            tess_tasks = [(p, img_path) for p, eng, img_path in ocr_tasks if eng == "tesseract"]
+            # Streaming just-in-time temp renderer (each rendered JPEG is unlinked immediately after OCR)
+            self.tmp_dir.mkdir(parents=True, exist_ok=True)
+            render_lock = threading.Lock()
 
-            if gemini_tasks:
+            def _render_temp_page(pno: int) -> Path:
+                tmp_jpg = self.tmp_dir / f"{job_id}_p{pno:03d}_{uuid.uuid4().hex[:6]}.jpg"
+                with render_lock:
+                    im = render_page_image(pdf_path, pno, dpi=options.render_dpi, max_dim=1950)
+                    im.save(tmp_jpg, "JPEG", quality=90, optimize=True, progressive=False)
+                return tmp_jpg
+
+            gemini_pages = [p for p, eng in ocr_tasks if eng == "gemini"]
+            tess_pages = [p for p, eng in ocr_tasks if eng == "tesseract"]
+
+            if gemini_pages:
                 eff_bsize = (
                     1
                     if (self.gemini_transport is not None and self.gemini_batch_transport is None)
                     else max(1, min(5, int(options.batch_size)))
                 )
-                batches = [gemini_tasks[i : i + eff_bsize] for i in range(0, len(gemini_tasks), eff_bsize)]
+                batches = [gemini_pages[i : i + eff_bsize] for i in range(0, len(gemini_pages), eff_bsize)]
                 eff_workers = min(options.concurrency, len(batches))
                 self._append_log(
                     job_id,
-                    f"Running GEMINI OCR ({options.gemini_model}, thinking={options.thinking_level}) on "
-                    f"{len(gemini_tasks)} page(s) in {len(batches)} batch(es) of up to {eff_bsize} "
+                    f"Running streaming GEMINI OCR ({options.gemini_model}, thinking={options.thinking_level}) on "
+                    f"{len(gemini_pages)} page(s) in {len(batches)} batch(es) of up to {eff_bsize} "
                     f"({eff_workers} worker{'s' if eff_workers > 1 else ''})...",
                 )
 
-                def process_gemini_batch(batch: List[Tuple[int, Path]]) -> None:
+                def process_gemini_batch(batch_pnos: List[int]) -> None:
                     if cancel_ev.is_set():
                         raise InterruptedError("Cancelled")
-                    results = transcribe_batch_gemini(
-                        page_items=batch,
-                        figures_dir=figures_dir,
-                        api_key=options.gemini_api_key,
-                        model=options.gemini_model,
-                        thinking_level=options.thinking_level,
-                        language=options.language,
-                        verbatim=options.verbatim,
-                        extract_figures=options.extract_figures,
-                        strip_headers_footers=options.strip_headers_footers,
-                        link_footnotes=options.link_footnotes,
-                        cancel_event=cancel_ev,
-                        transport_fn=self.gemini_transport,
-                        batch_transport_fn=self.gemini_batch_transport,
-                    )
-                    img_lookup = dict(batch)
-                    for p, _ in batch:
-                        if cancel_ev.is_set():
-                            raise InterruptedError("Cancelled")
-                        md, bp, figs = results[p]
-                        sim: Optional[float] = None
-                        flagged = False
-                        if options.crosscheck_tesseract and has_tess and not cancel_ev.is_set():
-                            try:
-                                chk = crosscheck_with_tesseract(img_lookup[p], md, language=options.language)
-                                sim = chk["similarity"]
-                                flagged = chk["flagged"]
-                                if flagged:
-                                    self._append_log(
-                                        job_id,
-                                        f"Page {p}: cross-check flagged for review (similarity {int(sim * 100)}%, char ratio {chk['char_ratio']}).",
-                                        level="warn",
+                    temp_items: List[Tuple[int, Path]] = []
+                    try:
+                        for p in batch_pnos:
+                            if cancel_ev.is_set():
+                                raise InterruptedError("Cancelled")
+                            temp_items.append((p, _render_temp_page(p)))
+                        results = transcribe_batch_gemini(
+                            page_items=temp_items,
+                            figures_dir=figures_dir,
+                            api_key=options.gemini_api_key,
+                            model=options.gemini_model,
+                            thinking_level=options.thinking_level,
+                            language=options.language,
+                            verbatim=options.verbatim,
+                            extract_figures=options.extract_figures,
+                            strip_headers_footers=options.strip_headers_footers,
+                            link_footnotes=options.link_footnotes,
+                            cancel_event=cancel_ev,
+                            transport_fn=self.gemini_transport,
+                            batch_transport_fn=self.gemini_batch_transport,
+                        )
+                        img_lookup = dict(temp_items)
+                        for p in batch_pnos:
+                            if cancel_ev.is_set():
+                                raise InterruptedError("Cancelled")
+                            md, bp, figs = results[p]
+                            sim: Optional[float] = None
+                            flagged = False
+                            if options.crosscheck_tesseract and has_tess and not cancel_ev.is_set():
+                                try:
+                                    chk = crosscheck_with_tesseract(
+                                        img_lookup[p], md, language=options.language, temp_dir=self.tmp_dir
                                     )
-                            except Exception:
-                                pass
-                        (pages_dir / f"page_{p:03d}.md").write_text(md, encoding="utf-8")
-                        wc = len(re.sub(r"<!--.*?-->", "", md).split())
-                        self._record_page(job_id, p, "gemini", bp, wc, sim, flagged, len(figs))
+                                    sim = chk["similarity"]
+                                    flagged = chk["flagged"]
+                                    if flagged:
+                                        self._append_log(
+                                            job_id,
+                                            f"Page {p}: cross-check flagged for review (similarity {int(sim * 100)}%, char ratio {chk['char_ratio']}).",
+                                            level="warn",
+                                        )
+                                except Exception:
+                                    pass
+                            (pages_dir / f"page_{p:03d}.md").write_text(md, encoding="utf-8")
+                            wc = len(re.sub(r"<!--.*?-->", "", md).split())
+                            self._record_page(job_id, p, "gemini", bp, wc, sim, flagged, len(figs))
+                    finally:
+                        for _, ip in temp_items:
+                            ip.unlink(missing_ok=True)
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
                     futs = [pool.submit(process_gemini_batch, b) for b in batches]
@@ -607,7 +646,7 @@ class JobManager:
                             cancel_ev.set()
                             raise
 
-            if tess_tasks and not cancel_ev.is_set():
+            if tess_pages and not cancel_ev.is_set():
                 tess_lang = choose_tess_lang(options.language, tess_status, strict_auto_bn=strict_auto_bn)
                 if not tess_status.get("has_ben"):
                     self._append_log(
@@ -616,30 +655,34 @@ class JobManager:
                         "If this book is in Bengali, use the bundled PuthiPress release or install ben.traineddata.",
                         level="warn",
                     )
-                eff_workers = min(options.concurrency, 3, len(tess_tasks))
+                eff_workers = min(options.concurrency, 3, len(tess_pages))
                 src_label = "bundled" if tess_status.get("bundled") else "system"
                 self._append_log(
                     job_id,
-                    f"Running TESSERACT OCR ({src_label}, lang={tess_lang}) on {len(tess_tasks)} page(s) "
+                    f"Running streaming TESSERACT OCR ({src_label}, lang={tess_lang}) on {len(tess_pages)} page(s) "
                     f"({eff_workers} worker{'s' if eff_workers > 1 else ''})...",
                 )
 
-                def process_tess_one(task: Tuple[int, Path]) -> None:
-                    p, img_path = task
+                def process_tess_one(p: int) -> None:
                     if cancel_ev.is_set():
                         raise InterruptedError("Cancelled")
-                    md, bp = tesseract_page_to_markdown(
-                        image_path=img_path,
-                        pdf_page=p,
-                        language=options.language,
-                        strip_page_num=options.strip_headers_footers,
-                    )
+                    img_path = _render_temp_page(p)
+                    try:
+                        md, bp = tesseract_page_to_markdown(
+                            image_path=img_path,
+                            pdf_page=p,
+                            language=options.language,
+                            strip_page_num=options.strip_headers_footers,
+                            temp_dir=self.tmp_dir,
+                        )
+                    finally:
+                        img_path.unlink(missing_ok=True)
                     (pages_dir / f"page_{p:03d}.md").write_text(md, encoding="utf-8")
                     wc = len(re.sub(r"<!--.*?-->", "", md).split())
                     self._record_page(job_id, p, "tesseract", bp, wc, None, False, 0)
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
-                    futs = [pool.submit(process_tess_one, t) for t in tess_tasks]
+                    futs = [pool.submit(process_tess_one, p) for p in tess_pages]
                     for fut in concurrent.futures.as_completed(futs):
                         try:
                             fut.result()
@@ -650,7 +693,7 @@ class JobManager:
                             raise
 
             if cancel_ev.is_set():
-                raise InterruptedError("Conversion paused by user. Cached pages were preserved — click Resume anytime.")
+                raise InterruptedError("Conversion paused by user. Cached pages were preserved — Resume or edit manually anytime.")
 
             # Assemble EPUB 3 package
             self._assemble(job_id, options, selected)
@@ -716,7 +759,6 @@ class JobManager:
             st["updated_at"] = now
             total = max(st["total_selected_pages"], 1)
             st["message"] = f"Processed page {page_num} ({method.upper()})"
-            # Persist periodically and at final page to minimize disk churn on huge text PDFs
             if done == total or method in ("gemini", "tesseract") or done % 10 == 0:
                 self._write_meta(job_id, st)
             elapsed = max(0.05, now - (st.get("started_at") or now))
@@ -754,6 +796,12 @@ class JobManager:
             if mp.is_file():
                 records.append((p, mp.read_text(encoding="utf-8")))
 
+        if not records:
+            raise ValueError(
+                "No readable content found on the selected pages. "
+                "Open the Manual Editor to write text or attach page images, then build your EPUB."
+            )
+
         cover_path: Optional[Path] = None
         if options.include_cover:
             try:
@@ -763,19 +811,42 @@ class JobManager:
 
         epub_name = safe_epub_filename(options.title)
         out_epub = jdir / "book.epub"
-        result = build_epub_from_pages(
-            page_records=records,
-            figures_dir=jdir / "figures",
-            cover_path=cover_path,
-            build_dir=jdir / "build",
-            output_epub=out_epub,
-            options=options,
-        )
-        # Also mirror the completed book into the user-visible output/ directory
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        temp_build = self.tmp_dir / f"build_{job_id}_{uuid.uuid4().hex[:6]}"
         try:
-            shutil.copy2(out_epub, self.output_dir / epub_name)
+            result = build_epub_from_pages(
+                page_records=records,
+                figures_dir=jdir / "figures",
+                cover_path=cover_path,
+                build_dir=temp_build,
+                output_epub=out_epub,
+                options=options,
+            )
+        finally:
+            shutil.rmtree(temp_build, ignore_errors=True)
+            # Also prune any legacy v1.0.x unpacked build/ or renders/ directories
+            shutil.rmtree(jdir / "build", ignore_errors=True)
+            shutil.rmtree(jdir / "renders", ignore_errors=True)
+
+        # Save user-visible copy into custom per-book output_dir or configured default output_dir
+        dest_dir = self.output_dir
+        if (options.output_dir or "").strip():
+            dest_dir = Path(validate_writable_dir(options.output_dir)["path"])
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        saved_copy = dest_dir / epub_name
+        try:
+            shutil.copy2(out_epub, saved_copy)
         except Exception:
-            pass
+            saved_copy = out_epub
+
+        source_removed = not (jdir / "source.pdf").is_file()
+        if options.auto_cleanup_source and (jdir / "source.pdf").is_file():
+            try:
+                (jdir / "source.pdf").unlink(missing_ok=True)
+                source_removed = True
+                self._append_log(job_id, "Removed temporary source PDF copy to save disk space.")
+            except Exception:
+                pass
 
         now = time.time()
         with self._lock:
@@ -785,7 +856,8 @@ class JobManager:
             st["error"] = None
             st["result"] = result
             st["epub_filename"] = epub_name
-            st["output_copy"] = str(self.output_dir / epub_name)
+            st["output_copy"] = str(saved_copy)
+            st["source_removed"] = source_removed
             st["options"] = options.sanitized_dict()
             st["finished_at"] = now
             st["updated_at"] = now
@@ -793,7 +865,7 @@ class JobManager:
 
         self._append_log(
             job_id,
-            f"Built {epub_name} — {result['chapter_count']} chapter(s), {result['word_count']:,} words, "
+            f"Built {epub_name} ({saved_copy}) — {result['chapter_count']} chapter(s), {result['word_count']:,} words, "
             f"{result['footnote_count']} footnote(s), {result['figure_count']} figure(s).",
             level="success",
         )
@@ -801,36 +873,160 @@ class JobManager:
         self._emit(job_id, "done", final_state)
         return final_state
 
+    def list_all_pages(self, job_id: str) -> List[Dict]:
+        """Return status entries for ALL selected PDF pages (including failed/unextracted pages)
+        so users can inspect scans and manually edit/create any page."""
+        jdir = self._job_dir(job_id)
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            total_pages = int((st.get("analysis") or {}).get("total_pages", 0))
+            selected = list(st.get("selected_pages") or range(1, total_pages + 1))
+            pinfo = dict(st.get("page_info") or {})
+
+        pages_dir = jdir / "pages"
+        ordered: List[Dict] = []
+        for p in selected:
+            info = pinfo.get(str(p))
+            has_file = (pages_dir / f"page_{p:03d}.md").is_file()
+            if info:
+                entry = dict(info)
+                wc = int(entry.get("word_count", 0) or 0)
+                fc = int(entry.get("figure_count", 0) or 0)
+                if entry.get("method") == "cover_skip":
+                    status = "cover_skip"
+                elif entry.get("flagged"):
+                    status = "flagged"
+                elif entry.get("edited"):
+                    status = "edited"
+                elif wc == 0 and fc == 0:
+                    status = "empty"
+                else:
+                    status = "ok"
+                entry["status"] = status
+                entry["exists"] = has_file
+                ordered.append(entry)
+            else:
+                ordered.append({
+                    "page": p,
+                    "method": "pending",
+                    "book_page": "NONE",
+                    "word_count": 0,
+                    "similarity": None,
+                    "flagged": False,
+                    "figure_count": 0,
+                    "edited": False,
+                    "status": "pending",
+                    "exists": has_file,
+                })
+        return ordered
+
     def get_page_markdown(self, job_id: str, page_num: int) -> Dict:
         jdir = self._job_dir(job_id)
-        mp = jdir / "pages" / f"page_{page_num:03d}.md"
-        if not mp.is_file():
-            raise FileNotFoundError(f"Page {page_num} has not been extracted yet.")
         with self._lock:
-            info = (self._state_cache.get(job_id) or {}).get("page_info", {}).get(str(page_num), {})
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            total_pages = int((st.get("analysis") or {}).get("total_pages", 0))
+            info = dict((st.get("page_info") or {}).get(str(page_num)) or {})
+        if page_num < 1 or (total_pages and page_num > total_pages):
+            raise ValueError(f"Page {page_num} is out of range (1-{total_pages}).")
+
+        mp = jdir / "pages" / f"page_{page_num:03d}.md"
+        has_source = (jdir / "source.pdf").is_file()
+        if mp.is_file():
+            return {
+                "page": page_num,
+                "markdown": mp.read_text(encoding="utf-8"),
+                "info": info or {"page": page_num, "method": "manual", "word_count": 0, "edited": False},
+                "exists": True,
+                "has_source": has_source,
+            }
+        # Allow opening & editing pages that failed OCR or have not been extracted yet
         return {
             "page": page_num,
-            "markdown": mp.read_text(encoding="utf-8"),
-            "info": info,
+            "markdown": f"<!-- PDF_PAGE: {page_num:03d} | BOOK_PAGE: NONE -->\n\n",
+            "info": info or {"page": page_num, "method": "pending", "word_count": 0, "edited": False},
+            "exists": False,
+            "has_source": has_source,
         }
 
     def update_page_markdown(self, job_id: str, page_num: int, markdown: str) -> Dict:
         jdir = self._job_dir(job_id)
-        mp = jdir / "pages" / f"page_{page_num:03d}.md"
-        if not mp.is_file():
-            raise FileNotFoundError(f"Page {page_num} not found.")
-        clean_md = unicodedata.normalize("NFC", markdown)
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            total_pages = int((st.get("analysis") or {}).get("total_pages", 0))
+        if page_num < 1 or (total_pages and page_num > total_pages):
+            raise ValueError(f"Page {page_num} is out of range (1-{total_pages}).")
+
+        pages_dir = jdir / "pages"
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        mp = pages_dir / f"page_{page_num:03d}.md"
+
+        clean_md = unicodedata.normalize("NFC", markdown or "").replace("\r\n", "\n")
+        if not re.match(r"^\s*<!--\s*PDF_PAGE:", clean_md):
+            clean_md = f"<!-- PDF_PAGE: {page_num:03d} | BOOK_PAGE: NONE -->\n\n{clean_md.lstrip()}"
+        if not clean_md.endswith("\n"):
+            clean_md += "\n"
         mp.write_text(clean_md, encoding="utf-8")
-        wc = len(re.sub(r"<!--.*?-->", "", clean_md).split())
+
+        body_wo_comments = re.sub(r"<!--.*?-->", "", clean_md)
+        wc = len(body_wo_comments.split())
+        fig_count = len(re.findall(r"\[\[IMAGE_FILE:", clean_md))
+        bm = re.search(r"BOOK_PAGE:\s*([^->]+?)-->", clean_md)
+        book_page = bm.group(1).strip() if bm else "NONE"
+
         with self._lock:
             st = self._state_cache[job_id]
-            entry = st.setdefault("page_info", {}).setdefault(str(page_num), {"page": page_num, "method": "edited"})
-            entry["word_count"] = wc
-            entry["edited"] = True
-            entry["flagged"] = False
+            pinfo = st.setdefault("page_info", {})
+            prev = pinfo.get(str(page_num)) or {}
+            prev_method = prev.get("method")
+            entry = {
+                "page": page_num,
+                "method": prev_method if prev_method not in (None, "", "pending", "cover_skip") else "manual",
+                "book_page": book_page,
+                "word_count": wc,
+                "similarity": prev.get("similarity"),
+                "flagged": False,
+                "figure_count": fig_count,
+                "edited": True,
+            }
+            pinfo[str(page_num)] = entry
+            if page_num not in st.get("selected_pages", []):
+                st.setdefault("selected_pages", []).append(page_num)
+                st["selected_pages"].sort()
+                st["total_selected_pages"] = len(st["selected_pages"])
+            st["completed_pages"] = sum(1 for p in st["selected_pages"] if str(p) in pinfo)
             st["updated_at"] = time.time()
             self._write_meta(job_id, st)
         return entry
+
+    def attach_page_as_image(self, job_id: str, page_num: int, dpi: int = 180) -> Dict:
+        """Render a tricky/unreadable PDF page into figures/ and return an [[IMAGE_FILE: ...]] Markdown tag."""
+        jdir = self._job_dir(job_id)
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            total_pages = int((st.get("analysis") or {}).get("total_pages", 0))
+        if page_num < 1 or (total_pages and page_num > total_pages):
+            raise ValueError(f"Page {page_num} is out of range (1-{total_pages}).")
+        pdf_path = jdir / "source.pdf"
+        if not pdf_path.is_file():
+            raise FileNotFoundError("Original PDF copy was removed; cannot capture page image.")
+
+        figs_dir = jdir / "figures"
+        figs_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"page_p{page_num:03d}.jpg"
+        im = render_page_image(pdf_path, page_num, dpi=dpi, max_dim=1700)
+        im.save(figs_dir / fname, "JPEG", quality=90, optimize=True, progressive=False)
+        return {
+            "filename": fname,
+            "tag": f"[[IMAGE_FILE: {fname} | পৃষ্ঠা {page_num}]]",
+        }
 
     def rebuild_job(self, job_id: str, new_options: Optional[ConvertOptions] = None) -> Dict:
         with self._lock:
@@ -838,9 +1034,11 @@ class JobManager:
             if not st:
                 raise KeyError(f"Job '{job_id}' not found.")
             if st.get("status") in ("running", "building"):
-                raise RuntimeError("Wait until the active conversion completes before rebuilding.")
+                raise RuntimeError("Wait until the active conversion completes before building.")
             opts = new_options if new_options is not None else ConvertOptions(**st["options"])
-            selected = list(st["selected_pages"])
+            selected = list(st.get("selected_pages") or range(1, int(st["analysis"]["total_pages"]) + 1))
+        if (opts.output_dir or "").strip():
+            validate_writable_dir(opts.output_dir)
         return self._assemble(job_id, opts, selected)
 
     def get_epub_path(self, job_id: str) -> Tuple[Path, str]:
@@ -855,9 +1053,182 @@ class JobManager:
             raise FileNotFoundError("EPUB has not been built for this job yet.")
         return p, fname
 
-    def resolve_preview_file(self, job_id: str, rel_path: str) -> Path:
-        oebps = (self._job_dir(job_id) / "build" / "OEBPS").resolve()
-        target = (oebps / rel_path).resolve()
-        if oebps not in target.parents or not target.is_file():
+    def get_saved_output_path(self, job_id: str) -> Path:
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                raise KeyError(f"Job '{job_id}' not found.")
+            out_copy = st.get("output_copy")
+        if out_copy and Path(out_copy).is_file():
+            return Path(out_copy)
+        p, _ = self.get_epub_path(job_id)
+        return p
+
+    def copy_epub_to_path(self, job_id: str, dest_path: Path) -> Path:
+        src, default_name = self.get_epub_path(job_id)
+        target = Path(dest_path).expanduser()
+        if target.is_dir():
+            target = target / default_name
+        if target.suffix.lower() != ".epub":
+            target = target.with_suffix(".epub")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved = target.resolve()
+        if resolved != src.resolve():
+            shutil.copy2(src, resolved)
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if st:
+                st["output_copy"] = str(resolved)
+                st["updated_at"] = time.time()
+                self._write_meta(job_id, st)
+        return resolved
+
+    def read_preview_asset(self, job_id: str, rel_path: str) -> Tuple[bytes, str]:
+        """Serve preview XHTML/CSS/fonts/images directly from book.epub ZIP (zero unpacked build/ disk bloat)."""
+        jdir = self._job_dir(job_id)
+        raw_rel = (rel_path or "").replace("\\", "/").lstrip("/")
+        parts = [seg for seg in raw_rel.split("/") if seg]
+        if not parts or any(seg in (".", "..") or "\x00" in seg for seg in parts):
+            raise ValueError("Invalid preview asset path.")
+        norm_rel = "/".join(parts)
+        zip_member = f"OEBPS/{norm_rel}"
+
+        epub_path = jdir / "book.epub"
+        data: Optional[bytes] = None
+        if epub_path.is_file():
+            try:
+                with zipfile.ZipFile(epub_path, "r") as zf:
+                    data = zf.read(zip_member)
+            except KeyError:
+                data = None
+
+        if data is None:
+            # Backward-compatible fallback for older v1.0.x jobs that still have build/OEBPS/
+            oebps = (jdir / "build" / "OEBPS").resolve()
+            target = (oebps / norm_rel).resolve()
+            if oebps in target.parents and target.is_file():
+                data = target.read_bytes()
+
+        if data is None:
             raise FileNotFoundError("Preview resource not found.")
-        return target
+
+        suf = Path(norm_rel).suffix.lower()
+        if suf == ".xhtml":
+            ctype = "text/html; charset=utf-8"
+        elif suf == ".ttf":
+            ctype = "font/ttf"
+        elif suf == ".css":
+            ctype = "text/css; charset=utf-8"
+        else:
+            ctype = mimetypes.guess_type(norm_rel)[0] or "application/octet-stream"
+        return data, ctype
+
+    def get_storage_stats(self, is_portable: bool = False) -> Dict:
+        renders_bytes = 0
+        build_bytes = 0
+        source_bytes = 0
+        job_epubs_bytes = 0
+        other_job_bytes = 0
+        completed_source_bytes = 0
+
+        with self._lock:
+            states_snap = {k: v.get("status") for k, v in self._state_cache.items()}
+
+        if self.jobs_dir.is_dir():
+            for jdir in self.jobs_dir.iterdir():
+                if not jdir.is_dir():
+                    continue
+                renders_bytes += _dir_bytes(jdir / "renders")
+                build_bytes += _dir_bytes(jdir / "build")
+                sp = jdir / "source.pdf"
+                if sp.is_file():
+                    sz = sp.stat().st_size
+                    source_bytes += sz
+                    if states_snap.get(jdir.name) == "completed":
+                        completed_source_bytes += sz
+                bp = jdir / "book.epub"
+                if bp.is_file():
+                    job_epubs_bytes += bp.stat().st_size
+                for sub in ("pages", "figures"):
+                    other_job_bytes += _dir_bytes(jdir / sub)
+                for fn in ("cover_raw.jpg", "cover_crop.jpg", "cover_custom.jpg", "meta.json"):
+                    fp = jdir / fn
+                    if fp.is_file():
+                        other_job_bytes += fp.stat().st_size
+
+        tmp_bytes = _dir_bytes(self.tmp_dir)
+        out_epubs_bytes = sum(f.stat().st_size for f in self.output_dir.glob("*.epub") if f.is_file()) if self.output_dir.is_dir() else 0
+        cache_bytes = renders_bytes + build_bytes + tmp_bytes
+        total_used = cache_bytes + source_bytes + job_epubs_bytes + other_job_bytes + out_epubs_bytes
+
+        try:
+            du = shutil.disk_usage(str(self.data_dir))
+            free_bytes, total_disk_bytes = int(du.free), int(du.total)
+        except Exception:
+            free_bytes, total_disk_bytes = 0, 0
+
+        drives = list_available_drives()
+        on_sys = is_on_system_drive(self.data_dir)
+        alt_drive = next((d for d in drives if not d["is_system"] and d["free_bytes"] > 500 * 1024 * 1024), None)
+
+        return {
+            "data_dir": str(self.data_dir),
+            "output_dir": str(self.output_dir),
+            "drive_root": get_drive_root(self.data_dir),
+            "is_system_drive": on_sys,
+            "is_portable": is_portable,
+            "has_active_jobs": self.has_active_jobs(),
+            "free_bytes": free_bytes,
+            "total_disk_bytes": total_disk_bytes,
+            "cache_bytes": cache_bytes,
+            "renders_cache_bytes": renders_bytes,
+            "build_cache_bytes": build_bytes,
+            "tmp_bytes": tmp_bytes,
+            "source_pdfs_bytes": source_bytes,
+            "completed_source_pdfs_bytes": completed_source_bytes,
+            "epubs_bytes": out_epubs_bytes + job_epubs_bytes,
+            "total_used_bytes": total_used,
+            "drives": drives,
+            "suggested_alt_drive": alt_drive,
+        }
+
+    def cleanup_storage(self, scope: str = "cache", is_portable: bool = False) -> Dict:
+        freed = 0
+        if not self.has_active_jobs():
+            freed += sweep_temp_dir(self.tmp_dir)
+
+        with self._lock:
+            active_ids = {jid for jid, s in self._state_cache.items() if s.get("status") in ("running", "building")}
+
+        if self.jobs_dir.is_dir():
+            for jdir in list(self.jobs_dir.iterdir()):
+                if not jdir.is_dir() or jdir.name in active_ids:
+                    continue
+                for sub_name in ("renders", "build"):
+                    sub = jdir / sub_name
+                    if sub.is_dir():
+                        freed += _dir_bytes(sub)
+                        shutil.rmtree(sub, ignore_errors=True)
+                if scope == "completed_sources":
+                    with self._lock:
+                        st = self._state_cache.get(jdir.name)
+                        is_done = bool(st and st.get("status") == "completed")
+                    sp = jdir / "source.pdf"
+                    if is_done and sp.is_file():
+                        try:
+                            sz = sp.stat().st_size
+                            sp.unlink(missing_ok=True)
+                            freed += sz
+                            with self._lock:
+                                st = self._state_cache.get(jdir.name)
+                                if st:
+                                    st["source_removed"] = True
+                                    st["updated_at"] = time.time()
+                                    self._write_meta(jdir.name, st)
+                        except Exception:
+                            pass
+
+        return {
+            "freed_bytes": freed,
+            "stats": self.get_storage_stats(is_portable=is_portable),
+        }

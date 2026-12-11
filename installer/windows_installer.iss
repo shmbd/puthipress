@@ -11,6 +11,7 @@ AppPublisher=PuthiPress
 AppSupportURL=https://github.com/shmbd/puthipress
 AppUpdatesURL=https://github.com/shmbd/puthipress/releases
 DefaultDirName={autopf}\PuthiPress
+DisableDirPage=no
 DefaultGroupName=PuthiPress
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest

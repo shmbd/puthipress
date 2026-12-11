@@ -84,6 +84,8 @@ class ConvertOptions(BaseModel):
     link_index_pages: bool = True
     line_height: float = Field(default=1.7, ge=1.35, le=2.1)
     text_align: TextAlign = "justify"
+    output_dir: str = Field(default="", max_length=500)
+    auto_cleanup_source: bool = False
 
     def sanitized_dict(self) -> Dict:
         """Return a dict safe to persist to disk (never storing the user's API key)."""
@@ -94,6 +96,25 @@ class ConvertOptions(BaseModel):
 
 class GeminiModelsRequest(BaseModel):
     api_key: str = Field(min_length=5, max_length=256)
+
+
+class StorageLocationRequest(BaseModel):
+    data_dir: Optional[str] = Field(default=None, max_length=500)
+    output_dir: Optional[str] = Field(default=None, max_length=500)
+    migrate_existing: bool = True
+
+
+class StorageCleanupRequest(BaseModel):
+    scope: Literal["cache", "completed_sources"] = "cache"
+
+
+class BrowseRequest(BaseModel):
+    initial_dir: Optional[str] = Field(default=None, max_length=500)
+    title: str = Field(default="Select Folder", max_length=120)
+
+
+class SaveAsRequest(BaseModel):
+    target_path: Optional[str] = Field(default=None, max_length=600)
 
 
 class PageUpdateRequest(BaseModel):

@@ -1216,11 +1216,150 @@ html, body {
 .modal-card {
   pointer-events: auto;
   width: min(520px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
   background: var(--paper);
   border: 1px solid var(--rule-strong);
   border-radius: var(--radius-md);
   padding: 22px 26px;
   box-shadow: 0 22px 50px -18px rgba(0,0,0,0.38);
+}
+
+.modal-wide {
+  width: min(580px, 100%);
+}
+
+.drive-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.81rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.drive-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok, #2e7d52);
+  flex-shrink: 0;
+}
+
+.drive-dot.warn {
+  background: #c57b1b;
+}
+
+.drive-tip-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  margin: 0 auto 16px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid hsla(34, 70%, 42%, 0.35);
+  background: hsla(38, 78%, 94%, 0.85);
+  color: var(--ink);
+  font-size: 0.84rem;
+}
+
+.link-inline-btn {
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.storage-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.storage-actions-row,
+.storage-cleanup-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.result-saved-path {
+  margin: 3px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--ink-soft);
+  word-break: break-all;
+}
+
+.editor-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--paper);
+}
+
+.md-quickbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--canvas);
+}
+
+.md-chip {
+  border: 1px solid var(--rule-strong);
+  background: var(--paper);
+  color: var(--ink-muted);
+  border-radius: var(--radius-sm);
+  padding: 3px 9px;
+  font-size: 0.77rem;
+  font-family: var(--font-ui);
+  cursor: pointer;
+}
+
+.md-chip:hover {
+  background: var(--inset);
+  color: var(--ink);
+}
+
+.md-chip-accent {
+  border-color: hsla(12, 66%, 36%, 0.4);
+  color: var(--accent);
+  font-weight: 600;
+  margin-left: auto;
+}
+
+.md-chip-accent:hover {
+  background: hsla(12, 66%, 36%, 0.08);
+  color: var(--accent);
+}
+
+.scan-missing-note {
+  margin: 40px auto;
+  max-width: 320px;
+  padding: 14px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--paper);
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+  line-height: 1.55;
+  border: 1px solid var(--rule);
+}
+
+.rail-sub.pending {
+  color: var(--ink-soft);
+  font-style: italic;
+}
+
+.rail-sub.empty {
+  color: #b46212;
+  font-weight: 600;
 }
 
 .install-guide {

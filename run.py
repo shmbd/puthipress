@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import os
-import platform
 import socket
 import sys
 import threading
@@ -17,17 +15,7 @@ from pathlib import Path
 import uvicorn
 
 from puthipress.server import create_app
-
-
-def default_user_data_dir() -> Path:
-    sys_name = platform.system()
-    if sys_name == "Windows":
-        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        return base / "PuthiPress"
-    if sys_name == "Darwin":
-        return Path.home() / "Library" / "Application Support" / "PuthiPress"
-    base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
-    return base / "puthipress"
+from puthipress.storage_config import configure_process_temp, resolve_storage_dirs
 
 
 def find_free_port(host: str, preferred: int) -> int:
@@ -74,22 +62,22 @@ def main() -> None:
 
     port = find_free_port(args.host, args.port)
     url = f"http://{args.host}:{port}"
-    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    data_dir = args.data_dir or (default_user_data_dir() if getattr(sys, "frozen", False) else base_dir / "data")
-    data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir, output_dir, is_portable = resolve_storage_dirs(cli_data_dir=args.data_dir)
+    configure_process_temp(data_dir)
 
-    print("=" * 56)
+    print("=" * 60)
     print("  PuthiPress (PDF -> EPUB 3 Studio)")
-    print(f"  Running locally at: {url}")
-    print(f"  Output folder:      {data_dir / 'output'}")
+    print(f"  Running locally at:  {url}")
+    print(f"  Data & Cache folder: {data_dir}{' (portable)' if is_portable else ''}")
+    print(f"  Output EPUB folder:  {output_dir}")
     print("  Keep this window open while converting books.")
     print("  Press Ctrl+C to stop.")
-    print("=" * 56)
+    print("=" * 60)
 
     if not args.no_browser:
         threading.Thread(target=open_when_ready, args=(url,), daemon=True).start()
 
-    application = create_app(data_dir=data_dir)
+    application = create_app(data_dir=data_dir, output_dir=output_dir, is_portable=is_portable)
     uvicorn.run(application, host=args.host, port=port, log_level="warning")
 
 

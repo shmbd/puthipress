@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional version label (e.g. v1.0.1)"
+        description: "Optional version label (e.g. v1.0.2)"
         required: false
-        default: "v1.0.1"
+        default: "v1.0.2"
 
 permissions:
   contents: write
@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.event.inputs.release_tag }}" }
-          if (-not $tag) { $tag = "v1.0.1" }
+          if (-not $tag) { $tag = "v1.0.2" }
           $v = $tag.TrimStart("v")
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -110,7 +110,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
           Copy-Item README.md, LICENSE -Destination dist/PuthiPress/
+          "portable" | Set-Content -Path dist/PuthiPress/portable.flag -Encoding ASCII
           Compress-Archive -Path dist/PuthiPress -DestinationPath "release_out/PuthiPress-${{ steps.ver.outputs.version }}-Windows-Portable.zip" -CompressionLevel Optimal
+          Remove-Item dist/PuthiPress/portable.flag -Force
       - name: Build Windows Setup Installer (Inno Setup)
         shell: pwsh
         run: |
@@ -137,8 +139,8 @@ jobs:
       - name: Resolve version string
         id: ver
         run: |
-          TAG="${GITHUB_REF_NAME:-v1.0.1}"
-          if [ "${{ github.ref_type }}" != "tag" ]; then TAG="${{ github.event.inputs.release_tag || 'v1.0.1' }}"; fi
+          TAG="${GITHUB_REF_NAME:-v1.0.2}"
+          if [ "${{ github.ref_type }}" != "tag" ]; then TAG="${{ github.event.inputs.release_tag || 'v1.0.2' }}"; fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Install dependencies & PyInstaller
@@ -241,25 +243,21 @@ jobs:
           বাংলা ও ইংরেজি যেকোনো PDF (ডিজিটাল টেক্সট বা স্ক্যান করা বই) থেকে **EPUB 3** (+ EPUB 2 `toc.ncx`) ই-বুক তৈরির স্ট্যান্ডঅ্যালোন ডেস্কটপ/লোকাল ওয়েব স্টুডিও। **Windows ও Linux বাইনারিতে Python এবং অফলাইন Tesseract (`ben` `tessdata_best` + `eng`) — দুটোই আগে থেকে বান্ডেল করা আছে।**
 
           ### এই ভার্সনে নতুন যা থাকছে (v__VER__)
-          - **জিরো-ইনস্টল অফলাইন বাংলা OCR:** Windows ও Linux প্যাকেজের ভেতরেই **Tesseract OCR**, উচ্চমানের **`ben.traineddata` (`tessdata_best`)**, এবং **`eng.traineddata` (`tessdata_fast`)** যুক্ত করা হয়েছে — আলাদা করে Tesseract বা বাংলা ল্যাঙ্গুয়েজ প্যাক নামাতে হবে না।
-          - **সাইলেন্ট ইংরেজি ফলব্যাক বাগ ফিক্স:** সিস্টেমে `ben.traineddata` না থাকলে আগে নীরবে ইংরেজিতে OCR হয়ে অদ্ভুত অক্ষর চলে আসত — এখন বাংলা/মিশ্র মোডে বাংলা ডাটা না থাকলে শুরুতেই পরিষ্কার সতর্কবার্তা দেবে, আর বান্ডেল করা ভার্সনকে সবসময় অগ্রাধিকার দেবে।
-          - **স্ক্যান ইমেজ প্রি-প্রসেসিং:** অফলাইন Tesseract চলার আগে পাতা গ্রেস্কেল Lanczos আপস্কেল, `autocontrast` ও হালকা শার্পেনিং করা হয়; অল্প টেক্সটের পাতা বাদ পড়লে স্বয়ংক্রিয়ভাবে `--psm 6` রিট্রাই করে।
-          - **আপডেটেড সক্রিয় Gemini মডেল + লাইভ লোড:** `gemini-3.5-flash-lite` (ডিফল্ট), `gemini-3.6-flash`, `gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`, `gemini-4-carbon` প্রিসেট যুক্ত হয়েছে; পাশে **Fetch / লোড** বাটন দিয়ে সরাসরি API key থেকে সক্রিয় মডেল আনা যাবে এবং **কাস্টম মডেল ID** লেখা যাবে।
-          - **মাল্টি-পেজ ব্যাচ OCR (কোটা ৩×–৫× সাশ্রয়):** Gemini Vision মোডে প্রতি API রিকোয়েস্টে **১–৫টি পাতা** একসাথে পাঠানো যায় (ডিফল্ট ৩) এবং কোনো পাতা বাদ পড়লে স্বয়ংক্রিয়ভাবে একক রিকোয়েস্টে রিট্রাই করে। সাথে `thinkingLevel` (`minimal` / `low` / `medium`) সেটিংস যোগ হয়েছে।
-          - **লাইভ প্রি-রেন্ডারিং অগ্রগতি:** বড় স্ক্যান PDF-এ OCR শুরু হওয়ার আগে পাতা ইমেজ রেন্ডার হওয়ার সময় রিয়েল-টাইমে `Rendering page X / N for OCR...` স্ট্যাটাস দেখাবে।
+          - **ড্রাইভ ও ফোল্ডার সিলেক্ট (`C:` ড্রাইভ ভরার সমাধান):** ওপরের **ড্রাইভ ও স্টোরেজ** বাটন থেকে সরাসরি আপনার ফাঁকা ড্রাইভ (`D:\`, `E:\` ইত্যাদি ফ্রি স্পেসসহ) সিলেক্ট বা নেটিভ উইন্ডোজ ডায়ালগে ফোল্ডার নির্বাচন করা যাবে — আগের ফাইলগুলো এক ক্লিকেই নতুন ড্রাইভে সরানো যায় এবং সব টেম্প ফাইল (`TMP`/`TEMP`) সেই ড্রাইভেই থাকে।
+          - **জিরো-ব্লোট স্ট্রিমিং OCR ও ক্যাশ পরিষ্কার:** আগে থেকে সব পাতার JPEG রেন্ডার করে শত শত MB জমা রাখা বন্ধ করা হয়েছে — প্রতিটি পাতা/ব্যাচ OCR শেষেই টেম্প ইমেজ ডিলিট হয়, প্রিভিউ সরাসরি `book.epub` ZIP থেকে চলে (কোনো আনপ্যাকড `build/` থাকে না), আর এক ক্লিকেই **ক্যাশ পরিষ্কার** ও **সম্পন্ন PDF কপি মুছুন** বাটন যোগ হয়েছে।
+          - **নিজের পছন্দমতো আউটপুট EPUB লোকেশন:** ডিফল্ট আউটপুট ফোল্ডার, বই-ভিত্তিক আউটপুট ফোল্ডার, এবং রেজাল্ট স্ক্রিনে **ফোল্ডারে সেভ করুন… (Save As)** ও **ফোল্ডার খুলুন** অপশন যোগ করা হয়েছে।
+          - **OCR ব্যর্থ হলেও নিজে সম্পাদনা করে EPUB তৈরি:** কোনো PDF থেকে স্বয়ংক্রিয়ভাবে কন্টেন্ট তৈরি করতে ব্যর্থ হলে বা বিরতি দিলে সরাসরি **নিজে সম্পাদনা করে EPUB তৈরি করুন** বাটনে ক্লিক করে বামের স্ক্যান দেখে ডানে লেখা যোগ বা ১ ক্লিকে **পৃষ্ঠা ছবি যুক্ত করুন** দিয়ে EPUB তৈরি করা যাবে।
+          - **পোর্টেবল মোড ও বাংলা UI পলিশ:** `Windows-Portable.zip` যেকোনো ড্রাইভে (`D:\PuthiPress\`) আনজিপ করলে স্বয়ংক্রিয়ভাবে সেই ফোল্ডারেই সব ডাটা রাখে (`C:` স্পর্শ করে না)। পাশাপাশি পুরো বাংলা UI-তে আরও পরিশীলিত ভাষা (`নির্বাচন করুন` / `সিলেক্ট করুন`) যুক্ত হয়েছে।
 
           ### ডাউনলোড
-          - **Windows ইনস্টলার (সবচেয়ে সহজ):** `PuthiPress-__VER__-Windows-Setup.exe` — ডাবল-ক্লিক করে ইনস্টল করুন (`v1.0.0` থাকলে সরাসরি ওপর দিয়ে আপগ্রেড হবে)।
-          - **Windows পোর্টেবল:** `PuthiPress-__VER__-Windows-Portable.zip` — আনজিপ করে `PuthiPress.exe` চালান।
-          - **Linux (x86_64):** `PuthiPress-__VER__-Linux-x86_64.tar.gz` — আনপ্যাক করে `./PuthiPress` চালান (অ্যাপ মেনু আইকনের জন্য ভেতরে `./install-desktop-entry.sh` আছে)।
+          - **Windows ইনস্টলার (সবচেয়ে সহজ):** `PuthiPress-__VER__-Windows-Setup.exe` — ইনস্টলের সময় চাইলে `D:\PuthiPress`-ও নির্বাচন করা যাবে।
+          - **Windows পোর্টেবল:** `PuthiPress-__VER__-Windows-Portable.zip` — `D:\`-এ আনজিপ করে `PuthiPress.exe` চালালে `C:` ড্রাইভে কিছুই জমবে না।
+          - **Linux (x86_64):** `PuthiPress-__VER__-Linux-x86_64.tar.gz` — আনপ্যাক করে `./PuthiPress` চালান।
           - **সোর্স প্যাকেজ (Windows/macOS/Linux + Python 3.10+):** `PuthiPress-__VER__-CrossPlatform-Source.zip`।
 
           ### নোট
-          - **Windows SmartScreen:** এক্সিকিউটেবলটিতে পেইড কোড-সাইনিং সার্টিফিকেট না থাকায় প্রথমবার *"Windows protected your PC"* দেখালে **More info → Run anyway** নির্বাচন করুন।
-          - **`v1.0.0` থেকে আপগ্রেড করলে:** আগে যোগ করা কোনো বইতে ইংরেজি হিজিবিজি ক্যাশ হয়ে থাকলে বইটি খুলে **সেটিংস → “নতুন করে সব পাতা পড়ুন”** চাপুন।
-          - তৈরি হওয়া EPUB ডাউনলোডের পাশাপাশি লোকালি সংরক্ষিত থাকে:
-            - Windows: `%LOCALAPPDATA%\PuthiPress\output`
-            - Linux: `~/.local/share/puthipress/output`
+          - **Windows SmartScreen:** প্রথমবার *"Windows protected your PC"* দেখালে **More info → Run anyway** নির্বাচন করুন।
+          - **আগের `v1.0.0`/`v1.0.1` ক্যাশ পরিষ্কার:** অ্যাপ খুলে ওপরের **ড্রাইভ ও স্টোরেজ** বাটনে গিয়ে **ক্যাশ পরিষ্কার করুন** চাপলেই পুরোনো `renders/` জায়গা সাথে সাথে খালি হবে।
           EOF
           sed -i "s/__VER__/${VER}/g" release_notes.md
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
@@ -267,6 +265,6 @@ jobs:
             gh release edit "${GITHUB_REF_NAME}" --notes-file release_notes.md
           else
             gh release create "${GITHUB_REF_NAME}" artifacts/* \
-              --title "PuthiPress ${GITHUB_REF_NAME} (Windows & Linux — Bundled Bangla OCR)" \
+              --title "PuthiPress ${GITHUB_REF_NAME} (Windows & Linux — Drive Selector & Manual Recovery)" \
               --notes-file release_notes.md
           fi

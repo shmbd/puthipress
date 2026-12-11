@@ -457,7 +457,7 @@ def run_tests() -> None:
         port = s.getsockname()[1]
         s.close()
 
-        api_app = create_app(data_dir=tmp / "api_data")
+        api_app = create_app(data_dir=tmp / "api_data", persist_config=False)
         srv = uvicorn.Server(uvicorn.Config(api_app, host="127.0.0.1", port=port, log_level="error"))
         th = threading.Thread(target=srv.run, daemon=True)
         th.start()
@@ -471,6 +471,17 @@ def run_tests() -> None:
             except Exception:
                 time.sleep(0.1)
         assert health["bundled_fonts"] == 6
+        assert "storage" in health and health["storage"]["data_dir"]
+
+        # Verify zero persistent renders/build/tmp bloat on completed Tesseract & Gemini batch jobs
+        sc_jdir = tmp / "data" / "jobs" / job_sc["job_id"]
+        assert not (sc_jdir / "renders").exists(), "Tesseract job left persistent renders/ directory"
+        assert not (sc_jdir / "build").exists(), "Tesseract job left persistent build/ directory"
+        assert not any((tmp / "data" / ".tmp").iterdir()), "Leftover files in .tmp/ after Tesseract OCR"
+        b_jdir = tmp / "bdata" / "jobs" / jb["job_id"]
+        assert not (b_jdir / "renders").exists(), "Gemini batch job left persistent renders/ directory"
+        assert not (b_jdir / "build").exists(), "Gemini batch job left persistent build/ directory"
+        assert not any((tmp / "bdata" / ".tmp").iterdir()), "Leftover files in .tmp/ after Gemini batch OCR"
 
         def post_multipart(url: str, field: str, fname: str, content: bytes, ctype: str):
             boundary = "----PuthiPressTestBoundary77"
@@ -504,10 +515,15 @@ def run_tests() -> None:
         with post_multipart(f"{base}/api/jobs/{jid}/cover", "file", "custom.png", buf.getvalue(), "image/png") as r:
             assert json.loads(r.read())["width"] == 400
 
-        # Start conversion
+        # Start conversion with per-book custom output_dir
+        custom_book_out = tmp / "custom_book_epubs"
         req = urllib.request.Request(
             f"{base}/api/jobs/{jid}/start",
-            data=json.dumps({"title": "এপিআই বাংলা বই", "mode": "auto"}).encode("utf-8"),
+            data=json.dumps({
+                "title": "এপিআই বাংলা বই",
+                "mode": "auto",
+                "output_dir": str(custom_book_out),
+            }).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -520,6 +536,31 @@ def run_tests() -> None:
                 break
             time.sleep(0.15)
         assert cur["status"] == "completed"
+        assert (custom_book_out / "এপিআই_বাংলা_বই.epub").is_file(), "Custom per-book output_dir copy missing"
+
+        # ZIP-backed preview & in-memory scan rendering write ZERO bytes to renders/ or build/
+        with urllib.request.urlopen(f"{base}/api/jobs/{jid}/preview/text/sec_001.xhtml") as r:
+            assert r.status == 200 and "বাংলা" in r.read().decode("utf-8")
+        with urllib.request.urlopen(f"{base}/api/jobs/{jid}/preview/fonts/NotoSerif-Regular.ttf") as r:
+            assert r.status == 200 and len(r.read()) > 50_000
+        with urllib.request.urlopen(f"{base}/api/jobs/{jid}/pages/1/image") as r:
+            assert r.headers["Content-Type"].startswith("image/jpeg") and len(r.read()) > 1000
+        api_jdir = tmp / "api_data" / "jobs" / jid
+        assert not (api_jdir / "renders").exists(), "In-memory scan preview unexpectedly created renders/"
+        assert not (api_jdir / "build").exists(), "ZIP-backed preview unexpectedly left build/"
+
+        # Save As to explicit custom target path
+        save_as_dest = tmp / "my_saved_copy" / "custom_name.epub"
+        req_sa = urllib.request.Request(
+            f"{base}/api/jobs/{jid}/save-as",
+            data=json.dumps({"target_path": str(save_as_dest)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_sa) as r:
+            sa_res = json.loads(r.read().decode("utf-8"))
+            assert sa_res["saved_path"] == str(save_as_dest.resolve())
+        assert save_as_dest.is_file() and save_as_dest.read_bytes().startswith(b"PK")
 
         # Edit page 1 Markdown & rebuild
         with urllib.request.urlopen(f"{base}/api/jobs/{jid}/pages/1") as r:
@@ -548,25 +589,137 @@ def run_tests() -> None:
             sec_text = zf.read("OEBPS/text/sec_001.xhtml").decode("utf-8")
             assert "বিশেষ_সম্পাদিত_টোকেন_২০২৬" in sec_text
 
-        # Path traversal check on preview route
+        # Path traversal check on ZIP-backed preview route
         try:
             urllib.request.urlopen(f"{base}/api/jobs/{jid}/preview/%2e%2e/%2e%2e/source.pdf")
             raise AssertionError("Traversal must be blocked")
         except urllib.error.HTTPError as e:
             assert e.code in (400, 404)
 
-        # Page scan image endpoint
-        with urllib.request.urlopen(f"{base}/api/jobs/{jid}/pages/1/image") as r:
-            assert r.headers["Content-Type"].startswith("image/jpeg")
+        # 6b. Manual Edit & Build Recovery when extraction fails (blank PDF -> error -> user edits & attaches page image -> builds valid EPUB)
+        print("6b. Manual Edit & Build Recovery + Storage Migration & Cleanup API...")
+        blank_pdf = tmp / "blank_fail.pdf"
+        bdoc = fitz.open()
+        bdoc.new_page(width=595, height=842)
+        bdoc.new_page(width=595, height=842)
+        bdoc.save(str(blank_pdf))
+        bdoc.close()
 
-        # Delete job
-        req_del = urllib.request.Request(f"{base}/api/jobs/{jid}", method="DELETE")
-        with urllib.request.urlopen(req_del) as r:
-            assert json.loads(r.read())["deleted"] is True
+        with post_multipart(f"{base}/api/upload", "file", "blank_fail.pdf", blank_pdf.read_bytes(), "application/pdf") as r:
+            fjob = json.loads(r.read().decode("utf-8"))
+        fid = fjob["job_id"]
+
+        # Run auto mode -> fails cleanly with no readable text
+        req_f = urllib.request.Request(
+            f"{base}/api/jobs/{fid}/start",
+            data=json.dumps({"title": "ম্যানুয়াল রিকভারি বই", "mode": "auto", "auto_cleanup_source": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_f) as r:
+            assert r.status == 200
+        for _ in range(40):
+            with urllib.request.urlopen(f"{base}/api/jobs/{fid}") as r:
+                fcur = json.loads(r.read().decode("utf-8"))
+            if fcur["status"] in ("completed", "error", "cancelled"):
+                break
+            time.sleep(0.1)
+        assert fcur["status"] == "error", f"Expected blank PDF failure, got {fcur['status']}"
+
+        # All pages are still listed & editable; attach page 2 image + write manual Bangla text on page 1 -> rebuild
+        with urllib.request.urlopen(f"{base}/api/jobs/{fid}/pages") as r:
+            fpages = json.loads(r.read().decode("utf-8"))["pages"]
+            assert len(fpages) == 2
+        with urllib.request.urlopen(f"{base}/api/jobs/{fid}/pages/1") as r:
+            fp1 = json.loads(r.read().decode("utf-8"))
+            assert "PDF_PAGE: 001" in fp1["markdown"] and fp1["has_source"] is True
+
+        req_att = urllib.request.Request(f"{base}/api/jobs/{fid}/pages/2/attach-image", data=b"", method="POST")
+        with urllib.request.urlopen(req_att) as r:
+            att = json.loads(r.read().decode("utf-8"))
+            assert "[[IMAGE_FILE: page_p002.jpg" in att["tag"]
+
+        manual_md = "<!-- PDF_PAGE: 001 | BOOK_PAGE: ১ -->\n\n# প্রথম অধ্যায়\n\nব্যর্থ হওয়া PDF থেকে নিজে সম্পাদনা করে তৈরি করা সম্পূর্ণ পরিষ্কার বাংলা প্যারাগ্রাফ।\n\n" + att["tag"] + "\n"
+        req_mput = urllib.request.Request(
+            f"{base}/api/jobs/{fid}/pages/1",
+            data=json.dumps({"markdown": manual_md}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req_mput) as r:
+            assert json.loads(r.read().decode("utf-8"))["edited"] is True
+
+        req_mrb = urllib.request.Request(f"{base}/api/jobs/{fid}/rebuild", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req_mrb) as r:
+            recovered = json.loads(r.read().decode("utf-8"))
+        assert recovered["status"] == "completed" and recovered["result"]["xml_valid"]
+        assert recovered["result"]["figure_count"] == 1
+        assert recovered["source_removed"] is True, "auto_cleanup_source did not remove source.pdf"
+        assert not (tmp / "api_data" / "jobs" / fid / "source.pdf").exists()
+        if recovered["result"]["epubcheck"].get("ran"):
+            assert recovered["result"]["epubcheck"]["valid"], recovered["result"]["epubcheck"]
+
+        # Storage stats, live cross-folder migration & cleanup API
+        # Seed a synthetic legacy renders/ file on jid to verify cleanup frees it
+        leg_renders = tmp / "api_data" / "jobs" / jid / "renders"
+        leg_renders.mkdir(parents=True, exist_ok=True)
+        (leg_renders / "page_001.jpg").write_bytes(b"X" * 32768)
+
+        with urllib.request.urlopen(f"{base}/api/storage") as r:
+            st_before = json.loads(r.read().decode("utf-8"))
+        assert st_before["renders_cache_bytes"] >= 32768 and len(st_before["drives"]) >= 1
+
+        req_cl = urllib.request.Request(
+            f"{base}/api/storage/cleanup",
+            data=json.dumps({"scope": "cache"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cl) as r:
+            cl_res = json.loads(r.read().decode("utf-8"))
+        assert cl_res["freed_bytes"] >= 32768 and cl_res["stats"]["renders_cache_bytes"] == 0
+
+        # Live relocate working data_dir & custom output_dir with migration
+        reloc_data = tmp / "relocated_drive_data"
+        reloc_out = tmp / "relocated_drive_epubs"
+        req_mv = urllib.request.Request(
+            f"{base}/api/storage/location",
+            data=json.dumps({
+                "data_dir": str(reloc_data),
+                "output_dir": str(reloc_out),
+                "migrate_existing": True,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req_mv) as r:
+            mv_res = json.loads(r.read().decode("utf-8"))
+        assert Path(mv_res["stats"]["data_dir"]).resolve() == reloc_data.resolve()
+        assert Path(mv_res["stats"]["output_dir"]).resolve() == reloc_out.resolve()
+        assert mv_res["migrated"]["moved_jobs"] >= 2
+        with urllib.request.urlopen(f"{base}/api/jobs/{jid}/download") as r:
+            assert r.read().startswith(b"PK")
+
+        # Cleanup completed source PDFs after migration
+        req_cls = urllib.request.Request(
+            f"{base}/api/storage/cleanup",
+            data=json.dumps({"scope": "completed_sources"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_cls) as r:
+            cls_res = json.loads(r.read().decode("utf-8"))
+        assert cls_res["freed_bytes"] > 0 and cls_res["stats"]["completed_source_pdfs_bytes"] == 0
+
+        # Delete jobs
+        for del_id in (jid, fid):
+            req_del = urllib.request.Request(f"{base}/api/jobs/{del_id}", method="DELETE")
+            with urllib.request.urlopen(req_del) as r:
+                assert json.loads(r.read())["deleted"] is True
 
         srv.should_exit = True
         th.join(timeout=3)
-        print("  [PASS] FastAPI REST endpoints, editor/rebuild, download & traversal guard")
+        print("  [PASS] FastAPI REST, ZIP preview, Save-As, manual recovery, storage migration & cleanup")
 
         # 7. CLI smoke test
         print("7. CLI conversion smoke test...")

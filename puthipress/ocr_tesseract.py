@@ -267,6 +267,7 @@ def run_tesseract_raw(
     language: str = "auto",
     timeout_sec: int = 120,
     preprocess: bool = True,
+    temp_dir: Optional[Path] = None,
 ) -> str:
     """Run Tesseract CLI and return NFC Unicode text, retrying with PSM 6 if PSM 3 drops sparse pages."""
     binary, tessdata_dir, lib_dir, _ = find_tesseract_runtime()
@@ -283,7 +284,13 @@ def run_tesseract_raw(
     target_img = image_path
     try:
         if preprocess:
-            tf = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+            if temp_dir is not None:
+                Path(temp_dir).mkdir(parents=True, exist_ok=True)
+            tf = tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=".png",
+                dir=str(temp_dir) if temp_dir is not None else None,
+            )
             tmp_path = Path(tf.name)
             tf.close()
             target_img = _preprocess_for_ocr(image_path, tmp_path)
@@ -329,9 +336,10 @@ def tesseract_page_to_markdown(
     pdf_page: int,
     language: str = "auto",
     strip_page_num: bool = True,
+    temp_dir: Optional[Path] = None,
 ) -> Tuple[str, str]:
     """OCR a scanned image via Tesseract and structure paragraphs, page number, and obvious headings."""
-    raw = run_tesseract_raw(image_path, language=language, preprocess=True).replace("\r\n", "\n")
+    raw = run_tesseract_raw(image_path, language=language, preprocess=True, temp_dir=temp_dir).replace("\r\n", "\n")
     raw = raw.replace("\x0c", "").strip()
     lines = raw.split("\n")
 
@@ -407,9 +415,14 @@ def _normalize_compare(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
-def crosscheck_with_tesseract(image_path: Path, vision_md: str, language: str = "auto") -> Dict:
+def crosscheck_with_tesseract(
+    image_path: Path,
+    vision_md: str,
+    language: str = "auto",
+    temp_dir: Optional[Path] = None,
+) -> Dict:
     """Compare an AI Vision Markdown page against an independent Tesseract pass to spot dropped lines."""
-    tess_text = run_tesseract_raw(image_path, language=language, preprocess=False)
+    tess_text = run_tesseract_raw(image_path, language=language, preprocess=False, temp_dir=temp_dir)
     v_norm = _normalize_compare(vision_md)
     t_norm = _normalize_compare(tess_text)
     v_chars = len(v_norm.replace(" ", ""))

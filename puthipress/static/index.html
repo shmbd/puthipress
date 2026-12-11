@@ -24,6 +24,10 @@
       </button>
 
       <nav class="topbar-actions" aria-label="Workspace controls">
+        <button type="button" id="btn-storage-modal" class="ghost-btn drive-pill" title="Storage & Output Folder">
+          <span class="drive-dot" id="drive-dot" aria-hidden="true"></span>
+          <span id="nav-drive-label" data-i18n="nav_storage">ড্রাইভ ও স্টোরেজ</span>
+        </button>
         <button type="button" id="btn-status-modal" class="ghost-btn status-trigger">
           <span id="status-dot" class="status-dot" aria-hidden="true"></span>
           <span data-i18n="nav_engine_status">ইঞ্জিন অবস্থা</span>
@@ -50,6 +54,11 @@
         <p class="hero-sub" data-i18n="hero_sub">ডিজিটাল টেক্সট PDF মুহূর্তেই অফলাইনে, আর স্ক্যান করা বই Gemini Vision AI বা অফলাইন Tesseract OCR দিয়ে ফন্ট, ফুটনোট ও মানচিত্রসহ রূপান্তর করুন।</p>
       </div>
 
+      <div id="drive-tip-bar" class="drive-tip-bar hidden">
+        <span id="drive-tip-text"></span>
+        <button type="button" id="btn-drive-tip-open" class="secondary-btn small-btn" data-i18n="btn_select_drive">ড্রাইভ সিলেক্ট করুন</button>
+      </div>
+
       <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-describedby="dropzone-hint">
         <input type="file" id="pdf-input" accept=".pdf,application/pdf" class="sr-only"/>
         <svg class="drop-icon" viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true">
@@ -57,7 +66,7 @@
           <path d="M23 6V14H31" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
           <path d="M20 27.5V18.5M20 18.5L16.2 22.3M20 18.5L23.8 22.3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        <p class="drop-title" id="dropzone-label" data-i18n="drop_title">এখানে PDF ফাইল টেনে ছাড়ুন অথবা ক্লিক করে বাছুন</p>
+        <p class="drop-title" id="dropzone-label" data-i18n="drop_title">এখানে PDF ফাইল টেনে ছাড়ুন অথবা ক্লিক করে নির্বাচন করুন</p>
         <p class="drop-hint" id="dropzone-hint" data-i18n="drop_hint">সর্বোচ্চ ৩০০ MB · বাংলা, ইংরেজি ও মিশ্র ভাষা · লোকালি আপনার কম্পিউটারেই প্রসেস হয়</p>
         <span class="btn-primary drop-cta" id="drop-cta-text" data-i18n="drop_btn">PDF নির্বাচন করুন</span>
       </div>
@@ -122,7 +131,7 @@
         <form id="convert-form" class="editorial-form" novalidate>
           <div class="form-head">
             <h2 class="section-title" data-i18n="wb_title">বইয়ের তথ্য ও রূপান্তর সেটিংস</h2>
-            <button type="button" id="btn-pick-another" class="link-btn" data-i18n="btn_pick_another">অন্য PDF বাছুন</button>
+            <button type="button" id="btn-pick-another" class="link-btn" data-i18n="btn_pick_another">অন্য PDF নির্বাচন করুন</button>
           </div>
 
           <fieldset class="form-group">
@@ -249,7 +258,7 @@
           </fieldset>
 
           <fieldset class="form-group">
-            <legend class="eyebrow" data-i18n="grp_layout">পৃষ্ঠা সীমা ও টাইপোগ্রাফি</legend>
+            <legend class="eyebrow" data-i18n="grp_layout">পৃষ্ঠা সীমা, টাইপোগ্রাফি ও সেভ লোকেশন</legend>
             <div class="field-row cols-3">
               <div class="field">
                 <label for="opt-page-range" data-i18n="lbl_page_range">পৃষ্ঠা রেঞ্জ (ঐচ্ছিক)</label>
@@ -277,6 +286,17 @@
               </div>
             </div>
 
+            <div class="field">
+              <label for="opt-book-output-dir">
+                <span data-i18n="lbl_book_output_dir">আউটপুট EPUB সেভ ফোল্ডার (ঐচ্ছিক)</span>
+                <button type="button" id="btn-open-storage-inline" class="inline-link link-inline-btn" data-i18n="link_change_drive">কাজের ড্রাইভ পরিবর্তন করুন</button>
+              </label>
+              <div class="input-with-btn">
+                <input type="text" id="opt-book-output-dir" autocomplete="off" placeholder=""/>
+                <button type="button" id="btn-browse-book-output" class="icon-inline-btn" data-i18n="btn_browse">নির্বাচন করুন…</button>
+              </div>
+            </div>
+
             <div class="check-grid">
               <label class="check-row"><input type="checkbox" id="opt-embed-fonts" checked/><span data-i18n="opt_embed_fonts">Noto Serif বাংলা ও ইংরেজি ফন্ট এমবেড</span></label>
               <label class="check-row"><input type="checkbox" id="opt-auto-chapters" checked/><span data-i18n="opt_auto_chapters">অটো অধ্যায় বিভাজন ও সূচিপত্র</span></label>
@@ -286,11 +306,13 @@
               <label class="check-row"><input type="checkbox" id="opt-page-anchors" checked/><span data-i18n="opt_page_anchors">মুদ্রিত পৃষ্ঠা অ্যাংকর ও নির্ঘণ্ট লিংক</span></label>
               <label class="check-row"><input type="checkbox" id="opt-title-page" checked/><span data-i18n="opt_title_page">শিরোনাম পৃষ্ঠা তৈরি</span></label>
               <label class="check-row"><input type="checkbox" id="opt-verbatim" checked/><span data-i18n="opt_verbatim">মূল বানান হুবহু সংরক্ষণ</span></label>
+              <label class="check-row"><input type="checkbox" id="opt-auto-cleanup-source"/><span data-i18n="opt_auto_cleanup_source">কনভার্ট শেষে অস্থায়ী PDF কপি মুছে ফেলুন</span></label>
             </div>
           </fieldset>
 
           <div class="form-actions">
             <button type="submit" id="btn-start-convert" class="btn-primary btn-lg" data-i18n="btn_convert">EPUB 3 তৈরি করুন</button>
+            <button type="button" id="btn-open-manual-editor" class="secondary-btn" data-i18n="btn_manual_create">নিজে লিখে তৈরি করুন</button>
             <button type="button" id="btn-force-reconvert" class="secondary-btn hidden" data-i18n="btn_reextract">নতুন করে সব পাতা পড়ুন</button>
             <button type="button" id="btn-back-to-result" class="link-btn hidden" data-i18n="btn_back_result">আগের প্রিভিউয়ে ফিরুন</button>
           </div>
@@ -323,7 +345,8 @@
 
         <div class="progress-actions">
           <button type="button" id="btn-cancel-job" class="secondary-btn" data-i18n="btn_pause">বিরতি দিন (Pause)</button>
-          <button type="button" id="btn-resume-job" class="btn-primary hidden" data-i18n="btn_resume">যেখান থেকে থেমেছে সেখান থেকে চালান</button>
+          <button type="button" id="btn-manual-recover" class="btn-primary hidden" data-i18n="btn_manual_recover">নিজে সম্পাদনা করে EPUB তৈরি করুন</button>
+          <button type="button" id="btn-resume-job" class="secondary-btn hidden" data-i18n="btn_resume">যেখান থেকে থেমেছে সেখান থেকে চালান</button>
           <button type="button" id="btn-edit-settings" class="secondary-btn hidden" data-i18n="btn_settings">সেটিংস পরিবর্তন</button>
           <button type="button" id="btn-prog-new" class="link-btn hidden" data-i18n="btn_new_book">নতুন বই</button>
         </div>
@@ -344,15 +367,19 @@
         <div class="result-summary">
           <h2 id="res-title" class="result-title">—</h2>
           <p id="res-metrics" class="result-metrics">—</p>
+          <p id="res-saved-path" class="result-saved-path hidden"></p>
         </div>
         <div class="result-actions">
           <span id="res-valid-badge" class="valid-badge"></span>
           <button type="button" id="btn-res-settings" class="secondary-btn small-btn" data-i18n="btn_settings">সেটিংস</button>
           <button type="button" id="btn-res-new" class="ghost-btn" data-i18n="btn_new_book">নতুন বই</button>
-          <a id="btn-download-epub" class="btn-primary" href="#" download data-i18n="btn_download">EPUB ডাউনলোড</a>
+          <button type="button" id="btn-open-folder" class="ghost-btn hidden" data-i18n="btn_open_folder">ফোল্ডার খুলুন</button>
+          <button type="button" id="btn-save-as" class="secondary-btn small-btn hidden" data-i18n="btn_save_as">ফোল্ডারে সেভ করুন…</button>
+          <a id="btn-download-epub" class="btn-primary hidden" href="#" download data-i18n="btn_download">EPUB ডাউনলোড</a>
         </div>
       </div>
 
+      <div id="res-manual-banner" class="callout callout-ok hidden" data-i18n="manual_editor_hint">বামের স্ক্যান দেখে ডান পাশে লেখা যোগ বা সম্পাদনা করুন (অথবা ‘পৃষ্ঠা ছবি যুক্ত করুন’ চাপুন), এরপর ‘EPUB তৈরি / রিবিল্ড’ বাটনে ক্লিক করুন।</div>
       <div id="res-warnings-bar" class="callout callout-warn hidden"></div>
 
       <div class="studio-frame">
@@ -391,18 +418,33 @@
         <!-- Side-by-side scan vs Markdown editor pane -->
         <div id="pane-editor" class="studio-main hidden">
           <div class="reader-toolbar">
-            <span id="editor-page-label" class="reader-ch-name">—</span>
+            <div class="reader-nav-btns">
+              <button type="button" id="btn-prev-page" class="icon-btn" title="Previous page">‹</button>
+              <span id="editor-page-label" class="reader-ch-name truncate">—</span>
+              <button type="button" id="btn-next-page" class="icon-btn" title="Next page">›</button>
+            </div>
             <div class="reader-prefs">
               <button type="button" id="btn-scan-zoom" class="ghost-btn small-ghost" data-i18n="btn_zoom_scan">জুম ১৫০%</button>
               <button type="button" id="btn-save-page" class="secondary-btn small-btn" data-i18n="btn_save_page">সেভ করুন</button>
-              <button type="button" id="btn-rebuild-epub" class="btn-primary small-btn" data-i18n="btn_rebuild">EPUB রিবিল্ড</button>
+              <button type="button" id="btn-rebuild-epub" class="btn-primary small-btn" data-i18n="btn_rebuild">EPUB তৈরি / রিবিল্ড</button>
             </div>
           </div>
           <div class="editor-split">
             <div class="scan-viewer" id="scan-viewer">
               <img id="editor-scan-img" src="" alt="Original PDF scan"/>
+              <p id="scan-missing-note" class="scan-missing-note hidden" data-i18n="scan_source_removed">ডিস্ক স্পেস বাঁচাতে মূল PDF কপি মুছে ফেলা হয়েছে — ডান পাশে Markdown সম্পাদনা করে EPUB রিবিল্ড করতে পারবেন।</p>
             </div>
-            <textarea id="editor-textarea" class="md-editor" spellcheck="false" aria-label="Page Markdown text"></textarea>
+            <div class="editor-col">
+              <div class="md-quickbar" aria-label="Markdown helpers">
+                <button type="button" class="md-chip" data-md-insert="# "># অধ্যায়</button>
+                <button type="button" class="md-chip" data-md-insert="## ">## শিরোনাম</button>
+                <button type="button" class="md-chip" data-md-wrap="**">B</button>
+                <button type="button" class="md-chip" data-md-wrap="*">I</button>
+                <button type="button" class="md-chip" data-md-insert="> ">“উদ্ধৃতি”</button>
+                <button type="button" id="btn-attach-page-img" class="md-chip md-chip-accent" data-i18n="btn_attach_page_img">পৃষ্ঠা ছবি যুক্ত করুন</button>
+              </div>
+              <textarea id="editor-textarea" class="md-editor" spellcheck="false" aria-label="Page Markdown text"></textarea>
+            </div>
           </div>
         </div>
       </div>
@@ -419,6 +461,58 @@
     <div id="drawer-list" class="drawer-list"></div>
   </aside>
 
+  <!-- Storage & Drive Selector Modal -->
+  <div id="storage-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-storage-title">
+    <div class="modal-card modal-wide">
+      <div class="drawer-head">
+        <h2 id="modal-storage-title" class="section-title" data-i18n="storage_modal_title">ড্রাইভ, আউটপুট ফোল্ডার ও ক্যাশ</h2>
+        <button type="button" id="btn-close-storage" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <div class="storage-section">
+        <div class="field">
+          <label for="opt-storage-drive" data-i18n="lbl_storage_drive">কাজের ডাটা ও ক্যাশ ড্রাইভ (OCR টেম্প ফাইল এখানে থাকবে)</label>
+          <select id="opt-storage-drive"></select>
+        </div>
+        <div class="field">
+          <div class="input-with-btn">
+            <input type="text" id="opt-storage-data-path" autocomplete="off" aria-label="Working data folder path"/>
+            <button type="button" id="btn-browse-data" class="icon-inline-btn" data-i18n="btn_browse">নির্বাচন করুন…</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="opt-output-drive" data-i18n="lbl_output_drive">আউটপুট EPUB সেভ ফোল্ডার (তৈরি বই যেখানে সেভ হবে)</label>
+          <select id="opt-output-drive"></select>
+        </div>
+        <div class="field">
+          <div class="input-with-btn">
+            <input type="text" id="opt-storage-output-path" autocomplete="off" aria-label="Output EPUB folder path"/>
+            <button type="button" id="btn-browse-output" class="icon-inline-btn" data-i18n="btn_browse">নির্বাচন করুন…</button>
+          </div>
+        </div>
+
+        <label class="check-row compact-check">
+          <input type="checkbox" id="opt-migrate-data" checked/>
+          <span data-i18n="opt_migrate_data">আগের ফাইল ও EPUB নতুন ফোল্ডারে সরান (পুরোনো ড্রাইভ খালি হবে)</span>
+        </label>
+
+        <div class="storage-actions-row">
+          <button type="button" id="btn-apply-storage" class="btn-primary" data-i18n="btn_apply_storage">ড্রাইভ ও ফোল্ডার সেভ করুন</button>
+        </div>
+      </div>
+
+      <div class="install-guide">
+        <h3 class="eyebrow" data-i18n="storage_usage_heading">বর্তমান স্টোরেজ ব্যবহার ও ক্যাশ পরিষ্কার</h3>
+        <dl class="diag-list modal-diag" id="storage-usage-list"></dl>
+        <div class="storage-cleanup-row">
+          <button type="button" id="btn-clean-cache" class="secondary-btn small-btn" data-i18n="btn_clean_cache">ক্যাশ পরিষ্কার করুন</button>
+          <button type="button" id="btn-clean-sources" class="secondary-btn small-btn" data-i18n="btn_clean_sources">সম্পন্ন PDF কপি মুছুন</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Engine Status Modal -->
   <div id="status-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-status-title">
     <div class="modal-card">
@@ -433,7 +527,7 @@
           <span class="cmd-os">Windows</span>
           <code>winget install UB-Mannheim.TesseractOCR</code>
         </div>
-        <p class="field-note" data-i18n="install_win_note">ইনস্টলার চলার সময় “Additional language data → Bengali” টিক দিয়ে দিন।</p>
+        <p class="field-note" data-i18n="install_win_note">Windows/Linux রিলিজ প্যাকেজে Tesseract ও বাংলা ডাটা বিল্ট-ইন থাকে। সোর্স থেকে চালালে ইনস্টলারের সময় Bengali টিক দিন।</p>
         <div class="cmd-row">
           <span class="cmd-os">macOS</span>
           <code>brew install tesseract tesseract-lang</code>
