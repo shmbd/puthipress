@@ -21,9 +21,18 @@ from PIL import Image, ImageDraw
 
 from puthipress.job_manager import JobManager, safe_epub_filename
 from puthipress.models import ConvertOptions, parse_page_range
-from puthipress.ocr_gemini import _is_gemini_3_or_newer, split_batch_response
+from puthipress.ocr_gemini import (
+    DailyQuotaExceededError,
+    RequestRateLimiter,
+    _is_gemini_3_or_newer,
+    _is_gemini_4,
+    build_generation_config,
+    resolve_effective_thinking_level,
+    split_batch_response,
+    validate_ocr_model_id,
+)
 from puthipress.ocr_tesseract import _looks_like_heading, choose_tess_lang
-from puthipress.pdf_analyzer import has_legacy_bengali_encoding
+from puthipress.pdf_analyzer import has_legacy_bengali_encoding, is_blank_scan_image
 from puthipress.text_extractor import CHAPTER_TEXT_RE
 
 
@@ -443,6 +452,122 @@ def run_tests() -> None:
             assert "প্রথম পাতার" in all_b and "দ্বিতীয় পাতার" in all_b and "রিকভারি হওয়া চতুর্থ পাতার" in all_b
         assert_epub_ok(epub_b, db["result"], "Gemini Batch OCR + Omission Recovery")
 
+        # 5c. v1.0.3 checks: Gemini 4 minimal->low fix, mediaResolution, Live/TTS guard, blank-scan skip, RPM limiter & quota fallback
+        print("5c. Gemini 4 thinking/config fix, Live/TTS guard, blank-scan skip, RPM pacer & daily-quota fallback...")
+        assert _is_gemini_4("gemini-4-hydrogen") and _is_gemini_4("gemini-4-neon") and _is_gemini_4("gemini-4-carbon")
+        assert not _is_gemini_4("gemini-3.5-flash-lite") and not _is_gemini_4("gemini-3.8-flash")
+        assert resolve_effective_thinking_level("gemini-4-hydrogen", "minimal") == "low"
+        assert resolve_effective_thinking_level("gemini-4-neon", "minimal") == "low"
+        assert resolve_effective_thinking_level("gemini-3.5-flash-lite", "minimal") == "minimal"
+
+        g4_cfg = build_generation_config("gemini-4-hydrogen", 6, thinking_level="minimal", media_resolution="low")
+        assert g4_cfg["thinkingConfig"] == {"thinkingLevel": "low"}, g4_cfg
+        assert g4_cfg["maxOutputTokens"] >= 32768, g4_cfg
+        assert g4_cfg["mediaResolution"] == "MEDIA_RESOLUTION_LOW", g4_cfg
+        g3_cfg = build_generation_config("gemini-3.5-flash-lite", 1, thinking_level="minimal", media_resolution="medium")
+        assert g3_cfg["thinkingConfig"] == {"thinkingLevel": "minimal"}, g3_cfg
+        assert g3_cfg["mediaResolution"] == "MEDIA_RESOLUTION_MEDIUM", g3_cfg
+
+        for bad_model in ["gemini-4-live", "gemini-2.5-flash-preview-tts", "text-embedding-004"]:
+            try:
+                validate_ocr_model_id(bad_model)
+                raise AssertionError(f"Expected ValueError rejecting incompatible model: {bad_model}")
+            except ValueError as ve:
+                assert bad_model in str(ve) or "OCR" in str(ve) or "Live" in str(ve), str(ve)
+
+        # Blank-scan detector: white sheet + thin outer scanner shadow = blank; sparse printed page = non-blank
+        blank_im = Image.new("RGB", (800, 1100), (253, 253, 253))
+        bd = ImageDraw.Draw(blank_im)
+        bd.rectangle([0, 0, 799, 18], fill=(120, 120, 120))  # thin outer scanner edge shadow (<5%)
+        assert is_blank_scan_image(blank_im), "Pure white scan with edge shadow should be detected as blank"
+        blank_jpg = tmp / "syn_blank.jpg"
+        blank_im.save(blank_jpg, "JPEG", quality=90)
+        assert not is_blank_scan_image(Image.open(scan_p3)), "Printed Bengali scan should NOT be detected as blank"
+
+        # Rate limiter interval math & cooperative spacing
+        rl5 = RequestRateLimiter(5)
+        assert abs(rl5.min_interval - 12.0) < 0.01
+        rl_fast = RequestRateLimiter(60)
+        rl_fast.min_interval = 0.08
+        t0 = time.monotonic()
+        rl_fast.acquire()
+        rl_fast.acquire()
+        assert (time.monotonic() - t0) >= 0.065, "RequestRateLimiter did not pace consecutive requests"
+
+        # End-to-end: 7-page scanned PDF (page 1 cover, pages 2-5 text, page 6 blank scan, page 7 text)
+        # Batch=6 puts all 6 scanned pages into 1 batch; page 6 is skipped locally (0 tokens, 0 RPM);
+        # gemini-4-hydrogen raises DailyQuotaExceededError -> automatically switches to gemini-3.5-flash-lite!
+        fb_models_called: list[tuple[str, list[int]]] = []
+
+        def fake_quota_fallback_batch(page_images, prompt: str, api_key: str, model: str, thinking_level: str = "minimal") -> str:
+            pnos = [p for p, _, _ in page_images]
+            fb_models_called.append((model, pnos))
+            if model == "gemini-4-hydrogen":
+                raise DailyQuotaExceededError("GenerateRequestsPerDayPerProjectPerModel exhausted")
+            assert model == "gemini-3.5-flash-lite", f"Unexpected fallback model: {model}"
+            chunks = []
+            for p in pnos:
+                hdr = "# প্রথম অধ্যায়\n\n" if p == 2 else ""
+                chunks.append(
+                    f"<<<PUTHIPRESS_PAGE:{p}>>>\n"
+                    f"<!-- PDF_PAGE: {p:03d} | BOOK_PAGE: {p - 1} -->\n\n"
+                    f"{hdr}স্বয়ংক্রিয় ফলব্যাক মডেলে রূপান্তরিত পাতা {p}-এর সম্পূর্ণ বাংলা অনুচ্ছেদ।\n"
+                )
+            return "\n\n".join(chunks)
+
+        fmgr = JobManager(tmp / "fbdata", gemini_batch_transport=fake_quota_fallback_batch)
+        fpdf = tmp / "fallback_syn.pdf"
+        make_scanned_pdf(fpdf, [cov_path, scan_p2, scan_p3, scan_p2, scan_p3, blank_jpg, scan_p3])
+        jf = fmgr.create_job_from_pdf(fpdf, "fallback_book.pdf")
+        fmgr.start_job(
+            jf["job_id"],
+            ConvertOptions(
+                title="কোটা ফলব্যাক পরীক্ষা",
+                mode="gemini",
+                gemini_api_key="TEST_FB_SECRET",
+                gemini_model="gemini-4-hydrogen",
+                thinking_level="minimal",
+                media_resolution="low",
+                batch_size=6,
+                max_rpm=0,
+                fallback_model="gemini-3.5-flash-lite",
+                concurrency=1,
+            ),
+        )
+        df = wait_job(fmgr, jf["job_id"])
+        assert df["status"] == "completed", df
+        assert df["page_info"]["6"]["method"] == "blank", f"Blank scanned page 6 was not skipped locally: {df['page_info']}"
+        assert fb_models_called == [
+            ("gemini-4-hydrogen", [2, 3, 4, 5, 7]),
+            ("gemini-3.5-flash-lite", [2, 3, 4, 5, 7]),
+        ], f"Unexpected fallback call trace: {fb_models_called}"
+        epub_f, _ = fmgr.get_epub_path(jf["job_id"])
+        assert_epub_ok(epub_f, df["result"], "Gemini 4 Blank-Scan Skip + Auto-Fallback")
+
+        # Verify daily quota exhaustion WITHOUT fallback pauses cleanly preserving cached state
+        def fake_always_exhausted(page_images, prompt: str, api_key: str, model: str, thinking_level: str = "minimal") -> str:
+            raise DailyQuotaExceededError("TokensPerDay exceeded")
+
+        pmgr = JobManager(tmp / "pdata", gemini_batch_transport=fake_always_exhausted)
+        ppdf = tmp / "pause_syn.pdf"
+        make_scanned_pdf(ppdf, [cov_path, scan_p2, scan_p3])
+        jp = pmgr.create_job_from_pdf(ppdf, "pause_book.pdf")
+        pmgr.start_job(
+            jp["job_id"],
+            ConvertOptions(
+                title="কোটা বিরতি পরীক্ষা",
+                mode="gemini",
+                gemini_api_key="TEST_PAUSE_SECRET",
+                gemini_model="gemini-4-hydrogen",
+                fallback_model="",
+                batch_size=2,
+                concurrency=1,
+            ),
+        )
+        dp = wait_job(pmgr, jp["job_id"])
+        assert dp["status"] == "cancelled" and "Daily quota" in (dp.get("message") or ""), dp
+        print("  [PASS] Gemini 4 config/guard, blank-scan skip (0 RPM/TPD), RPM pacer & daily-quota fallback/pause")
+
         # 6. FastAPI endpoint tests using Starlette/FastAPI HTTP via live localhost ephemeral thread
         print("6. FastAPI API integration (upload, cover, edit, rebuild, download, traversal guard)...")
         import socket
@@ -514,6 +639,26 @@ def run_tests() -> None:
         Image.new("RGB", (400, 600), (140, 50, 30)).save(buf, format="PNG")
         with post_multipart(f"{base}/api/jobs/{jid}/cover", "file", "custom.png", buf.getvalue(), "image/png") as r:
             assert json.loads(r.read())["width"] == 400
+
+        # Upfront API rejection of incompatible Live API model (gemini-4-live)
+        req_bad_model = urllib.request.Request(
+            f"{base}/api/jobs/{jid}/start",
+            data=json.dumps({
+                "title": "Bad Model Test",
+                "mode": "gemini",
+                "gemini_api_key": "TEST_DUMMY_KEY",
+                "gemini_model": "gemini-4-live",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_bad_model)
+            raise AssertionError("Expected HTTP 400 for gemini-4-live")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+            err_body = e.read().decode("utf-8", errors="replace")
+            assert "gemini-4-live" in err_body or "Live" in err_body, err_body
 
         # Start conversion with per-book custom output_dir
         custom_book_out = tmp / "custom_book_epubs"

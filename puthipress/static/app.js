@@ -85,8 +85,15 @@
   }
 
   function fmtBatchLabel(val) {
-    const n = Math.max(1, Math.min(5, Number(val) || 3));
+    const n = Math.max(1, Math.min(10, Number(val) || 5));
     return n > 1 ? `${n} (≈${n}×)` : "1";
+  }
+
+  function fmtTokens(n) {
+    const num = Number(n || 0);
+    if (num >= 1000000) return `${(num / 1000000).toFixed(2)}M`;
+    if (num >= 1000) return `${(num / 1000).toFixed(1)}K`;
+    return String(num);
   }
 
   function showStage(name) {
@@ -392,14 +399,26 @@
     const customInput = $("opt-gemini-custom-model");
     const isCustom = id === CUSTOM_MODEL_VALUE;
     customInput.classList.toggle("hidden", !isCustom);
+    const activeId = isCustom ? (customInput.value.trim() || "") : id;
+    const isG4 = /gemini-4/i.test(activeId);
+    const fbRow = $("row-auto-fallback");
+    if (fbRow) {
+      fbRow.classList.toggle("hidden", activeId.toLowerCase() === DEFAULT_MODEL);
+    }
     if (isCustom) {
       $("model-note").textContent = state.lang === "bn"
-        ? "Google AI Studio-র যেকোনো সক্রিয় generateContent মডেল ID দিন।"
-        : "Enter any active Google AI Studio generateContent model ID.";
+        ? "Google AI Studio-র যেকোনো সক্রিয় generateContent মডেল ID দিন (Live/TTS নয়)।"
+        : "Enter any active Google AI Studio generateContent model ID (not Live/TTS).";
       return;
     }
     const found = getAvailableModels().find((m) => m.id === id);
-    $("model-note").textContent = found ? (state.lang === "bn" ? (found.note_bn || found.id) : (found.note_en || found.id)) : "";
+    let note = found ? (state.lang === "bn" ? (found.note_bn || found.id) : (found.note_en || found.id)) : "";
+    if (isG4 && $("opt-thinking-level").value === "minimal") {
+      note += state.lang === "bn"
+        ? " · Gemini 4-এ স্বয়ংক্রিয়ভাবে Low থিংকিং চলবে।"
+        : " · Uses Low thinking automatically on Gemini 4.";
+    }
+    $("model-note").textContent = note;
   }
 
   async function fetchLiveGeminiModels() {
@@ -676,13 +695,19 @@
       $("opt-remember-key").checked = true;
     }
     renderModelsSelect(o.gemini_model || DEFAULT_MODEL);
-    const bs = Math.max(1, Math.min(5, Number(o.batch_size || 3)));
+    const bs = Math.max(1, Math.min(10, Number(o.batch_size || 5)));
     $("opt-batch-size").value = String(bs);
     $("val-batch-size").textContent = fmtBatchLabel(bs);
     $("opt-thinking-level").value = ["minimal", "low", "medium"].includes(o.thinking_level) ? o.thinking_level : "minimal";
+    $("opt-media-res").value = ["low", "medium", "high"].includes(o.media_resolution) ? o.media_resolution : "medium";
     $("opt-concurrency").value = String(o.concurrency || 3);
     $("val-concurrency").textContent = String(o.concurrency || 3);
+    const rpmVal = String(o.max_rpm || 0);
+    const rpmSel = $("opt-max-rpm");
+    rpmSel.value = Array.from(rpmSel.options).some((opt) => opt.value === rpmVal) ? rpmVal : "0";
+    $("opt-auto-fallback").checked = o.fallback_model === undefined ? true : Boolean(o.fallback_model);
     $("opt-crosscheck").checked = Boolean(o.crosscheck_tesseract);
+    updateModelNote();
 
     $("opt-page-range").value = o.page_range || "";
     const lh = Number(o.line_height || 1.72);
@@ -727,6 +752,8 @@
     }
     const alignEl = document.querySelector('input[name="text_align"]:checked');
     const title = $("opt-title").value.trim() || (state.currentJob?.analysis?.suggested_title) || "Untitled Book";
+    const selModel = resolveSelectedModel();
+    const autoFb = $("opt-auto-fallback").checked && selModel.toLowerCase() !== DEFAULT_MODEL;
     return {
       title,
       author: $("opt-author").value.trim(),
@@ -737,9 +764,12 @@
       language: $("opt-language").value,
       mode: selectedMode(),
       gemini_api_key: key,
-      gemini_model: resolveSelectedModel(),
+      gemini_model: selModel,
       thinking_level: $("opt-thinking-level").value || "minimal",
-      batch_size: Math.max(1, Math.min(5, Number($("opt-batch-size").value || 3))),
+      media_resolution: $("opt-media-res").value || "medium",
+      batch_size: Math.max(1, Math.min(10, Number($("opt-batch-size").value || 5))),
+      max_rpm: Math.max(0, Math.min(60, Number($("opt-max-rpm").value || 0))),
+      fallback_model: autoFb ? DEFAULT_MODEL : "",
       concurrency: Number($("opt-concurrency").value || 3),
       render_dpi: 200,
       verbatim: $("opt-verbatim").checked,
@@ -809,6 +839,20 @@
     }
   }
 
+  function updateTokenView(usage) {
+    const el = $("prog-tokens");
+    if (!el) return;
+    if (!usage || !usage.requests) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    const thinkPart = usage.thinking ? ` (${fmtTokens(usage.thinking)} think)` : "";
+    const cachePart = usage.cached ? ` · ${fmtTokens(usage.cached)} cached` : "";
+    el.textContent = `${usage.requests} req · ${fmtTokens(usage.total)} tok${thinkPart}${cachePart}`;
+    el.classList.remove("hidden");
+  }
+
   function openProgressStage(job) {
     showStage("progress");
     $("prog-thumb").src = `/api/jobs/${job.job_id}/cover?crop=1&custom=1&v=${state.coverBust}`;
@@ -816,6 +860,7 @@
     $("prog-status-label").textContent = t(`status_${job.status}`) || job.status;
     $("prog-subtitle").textContent = job.message || "";
     updateProgressView(job.completed_pages || 0, job.total_selected_pages || 1);
+    updateTokenView(job.token_usage);
 
     const errBox = $("prog-error-box");
     if (job.status === "error" && job.error) {
@@ -863,6 +908,11 @@
       const line = `p.${String(d.page).padStart(3, "0")} [${d.method.toUpperCase()}]${extra.length ? " — " + extra.join(" · ") : ""}`;
       appendLogLine(line, d.flagged ? "warn" : "info");
       $("prog-subtitle").textContent = line;
+    });
+
+    es.addEventListener("usage", (e) => {
+      const d = JSON.parse(e.data);
+      updateTokenView(d);
     });
 
     es.addEventListener("log", (e) => {
@@ -1449,7 +1499,21 @@
 
     document.querySelectorAll('input[name="mode"]').forEach((r) => r.addEventListener("change", updateModeUI));
     $("opt-gemini-model").addEventListener("change", updateModelNote);
+    $("opt-gemini-custom-model").addEventListener("input", updateModelNote);
+    $("opt-thinking-level").addEventListener("change", updateModelNote);
     $("btn-fetch-models").addEventListener("click", fetchLiveGeminiModels);
+    $("btn-free-tier-preset").addEventListener("click", () => {
+      $("opt-batch-size").value = "6";
+      $("val-batch-size").textContent = fmtBatchLabel(6);
+      $("opt-concurrency").value = "1";
+      $("val-concurrency").textContent = "1";
+      $("opt-max-rpm").value = "5";
+      $("opt-media-res").value = "low";
+      $("opt-thinking-level").value = "minimal";
+      $("opt-auto-fallback").checked = true;
+      updateModelNote();
+      showToast(t("toast_free_preset_applied"), 4200);
+    });
     $("btn-toggle-key").addEventListener("click", () => {
       const k = $("opt-gemini-key");
       const show = k.type === "password";

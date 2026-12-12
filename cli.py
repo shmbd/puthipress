@@ -28,8 +28,11 @@ def main() -> int:
     parser.add_argument("--mode", choices=["auto", "text", "gemini", "tesseract"], default="auto", help="Extraction mode")
     parser.add_argument("--gemini-key", default=os.environ.get("GEMINI_API_KEY", ""), help="Gemini API key (or set GEMINI_API_KEY)")
     parser.add_argument("--model", default="gemini-3.5-flash-lite", help="Gemini model ID (default: gemini-3.5-flash-lite)")
-    parser.add_argument("--thinking", choices=["minimal", "low", "medium"], default="minimal", help="Gemini 3+/4 thinking level (default: minimal)")
-    parser.add_argument("--batch-size", type=int, default=3, help="Scanned pages per Gemini API request (1-5, default: 3)")
+    parser.add_argument("--thinking", choices=["minimal", "low", "medium"], default="minimal", help="Thinking level (auto-mapped minimal->low on Gemini 4)")
+    parser.add_argument("--media-res", choices=["low", "medium", "high"], default="medium", help="Gemini image resolution: low (~280 tok/p), medium (~560), high (~1120)")
+    parser.add_argument("--batch-size", type=int, default=5, help="Scanned pages per Gemini API request (1-10, default: 5)")
+    parser.add_argument("--max-rpm", type=int, default=0, help="Max Gemini requests per minute (0=unlimited; e.g. 5 for Free tier)")
+    parser.add_argument("--fallback-model", default="", help="Optional fallback model ID if daily quota is hit (e.g. gemini-3.5-flash-lite)")
     parser.add_argument("--pages", default="", help="Page range, e.g. '1-20' or '1-5,10-15'")
     parser.add_argument("--workers", type=int, default=3, help="Parallel OCR workers (1-6)")
     parser.add_argument("--no-cover", action="store_true", help="Do not embed page 1 as cover")
@@ -62,7 +65,10 @@ def main() -> int:
             gemini_api_key=args.gemini_key,
             gemini_model=args.model,
             thinking_level=args.thinking,
-            batch_size=max(1, min(5, args.batch_size)),
+            media_resolution=args.media_res,
+            batch_size=max(1, min(10, args.batch_size)),
+            max_rpm=max(0, min(60, args.max_rpm)),
+            fallback_model=args.fallback_model,
             concurrency=max(1, min(6, args.workers)),
             page_range=args.pages,
             include_cover=not args.no_cover,

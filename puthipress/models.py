@@ -10,43 +10,44 @@ ConversionMode = Literal["auto", "text", "gemini", "tesseract"]
 LanguageOption = Literal["auto", "bn", "en", "bn+en"]
 TextAlign = Literal["justify", "left"]
 ThinkingLevel = Literal["minimal", "low", "medium"]
+MediaResolution = Literal["low", "medium", "high"]
 
 DEFAULT_GEMINI_MODELS = [
     {
         "id": "gemini-3.5-flash-lite",
-        "label": "Gemini 3.5 Flash-Lite",
-        "note_en": "Fastest, lowest cost, built for document OCR (recommended)",
-        "note_bn": "সবচেয়ে দ্রুত ও সাশ্রয়ী, ডকুমেন্ট OCR-এর জন্য সেরা (প্রস্তাবিত)",
+        "label": "Gemini 3.5 Flash-Lite (Free Tier · Fastest)",
+        "note_en": "Fastest & lowest token burn ($0.30/$2.50 paid, Free tier available; supports minimal thinking)",
+        "note_bn": "সবচেয়ে দ্রুত ও টোকেন-সাশ্রয়ী (Free tier আছে · minimal থিংকিং সাপোর্ট করে)",
     },
     {
-        "id": "gemini-3.6-flash",
-        "label": "Gemini 3.6 Flash",
-        "note_en": "Balanced multimodal Flash (replaces 3.5 Flash)",
-        "note_bn": "ভারসাম্যপূর্ণ মাল্টিমোডাল Flash (3.5 Flash-এর উত্তরসূরি)",
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen (Free Tier · Best Bangla OCR)",
+        "note_en": "Best Bangla scan accuracy (Free tier available; uses Low thinking for fastest OCR)",
+        "note_bn": "পুরোনো বাংলা স্ক্যান, যুক্তাক্ষর ও ফুটনোটে সেরা (Free tier আছে · স্বয়ংক্রিয়ভাবে Low থিংকিং চলে)",
+    },
+    {
+        "id": "gemini-4-neon",
+        "label": "Gemini 4 Neon (Paid · Frontier OCR)",
+        "note_en": "Frontier accuracy for hard historical scans ($3/$15 per 1M tokens, Paid tier only)",
+        "note_bn": "অত্যন্ত জটিল ও পুরোনো স্ক্যানের জন্য ফ্রন্টিয়ার মান (শুধু Paid tier)",
     },
     {
         "id": "gemini-3.8-flash",
         "label": "Gemini 3.8 Flash",
-        "note_en": "Strongest Flash for complex footnotes, tables & old scans",
-        "note_bn": "জটিল ফুটনোট, টেবিল ও পুরোনো স্ক্যানের জন্য সবচেয়ে শক্তিশালী Flash",
+        "note_en": "Strong Flash multimodal model for complex tables & footnotes",
+        "note_bn": "জটিল টেবিল ও ফুটনোটের জন্য শক্তিশালী Flash মডেল",
     },
     {
-        "id": "gemini-3.1-flash-lite",
-        "label": "Gemini 3.1 Flash-Lite",
-        "note_en": "Lightweight high-throughput fallback",
-        "note_bn": "হালকা ও দ্রুত বিকল্প মডেল",
-    },
-    {
-        "id": "gemini-4-hydrogen",
-        "label": "Gemini 4 Hydrogen",
-        "note_en": "Gemini 4 fast frontier model",
-        "note_bn": "Gemini 4 দ্রুত ফ্রন্টিয়ার মডেল",
+        "id": "gemini-3.6-flash",
+        "label": "Gemini 3.6 Flash",
+        "note_en": "Balanced multimodal Flash fallback",
+        "note_bn": "ভারসাম্যপূর্ণ মাল্টিমোডাল Flash বিকল্প",
     },
     {
         "id": "gemini-4-carbon",
-        "label": "Gemini 4 Carbon",
-        "note_en": "Gemini 4 flagship reasoning & multimodal accuracy",
-        "note_bn": "Gemini 4 সর্বোচ্চ মানের ফ্ল্যাগশিপ মডেল",
+        "label": "Gemini 4 Carbon (Paid · Deepest)",
+        "note_en": "Slowest/heaviest reasoning model ($4/$20, Paid tier only — overkill for routine OCR)",
+        "note_bn": "সর্বোচ্চ রিজনিং মডেল (শুধু Paid tier — সাধারণ OCR-এ ধীর ও ব্যয়বহুল)",
     },
 ]
 
@@ -64,7 +65,10 @@ class ConvertOptions(BaseModel):
     gemini_api_key: str = Field(default="", max_length=256)
     gemini_model: str = Field(default="gemini-3.5-flash-lite", max_length=120)
     thinking_level: ThinkingLevel = "minimal"
-    batch_size: int = Field(default=3, ge=1, le=5)
+    media_resolution: MediaResolution = "medium"
+    batch_size: int = Field(default=5, ge=1, le=10)
+    max_rpm: int = Field(default=0, ge=0, le=60)
+    fallback_model: str = Field(default="gemini-3.5-flash-lite", max_length=120)
     concurrency: int = Field(default=3, ge=1, le=6)
     render_dpi: int = Field(default=200, ge=110, le=300)
     verbatim: bool = True

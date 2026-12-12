@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional version label (e.g. v1.0.2)"
+        description: "Optional version label (e.g. v1.0.3)"
         required: false
-        default: "v1.0.2"
+        default: "v1.0.3"
 
 permissions:
   contents: write
@@ -46,7 +46,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.event.inputs.release_tag }}" }
-          if (-not $tag) { $tag = "v1.0.2" }
+          if (-not $tag) { $tag = "v1.0.3" }
           $v = $tag.TrimStart("v")
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -139,8 +139,8 @@ jobs:
       - name: Resolve version string
         id: ver
         run: |
-          TAG="${GITHUB_REF_NAME:-v1.0.2}"
-          if [ "${{ github.ref_type }}" != "tag" ]; then TAG="${{ github.event.inputs.release_tag || 'v1.0.2' }}"; fi
+          TAG="${GITHUB_REF_NAME:-v1.0.3}"
+          if [ "${{ github.ref_type }}" != "tag" ]; then TAG="${{ github.event.inputs.release_tag || 'v1.0.3' }}"; fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Install dependencies & PyInstaller
@@ -243,11 +243,11 @@ jobs:
           বাংলা ও ইংরেজি যেকোনো PDF (ডিজিটাল টেক্সট বা স্ক্যান করা বই) থেকে **EPUB 3** (+ EPUB 2 `toc.ncx`) ই-বুক তৈরির স্ট্যান্ডঅ্যালোন ডেস্কটপ/লোকাল ওয়েব স্টুডিও। **Windows ও Linux বাইনারিতে Python এবং অফলাইন Tesseract (`ben` `tessdata_best` + `eng`) — দুটোই আগে থেকে বান্ডেল করা আছে।**
 
           ### এই ভার্সনে নতুন যা থাকছে (v__VER__)
-          - **ড্রাইভ ও ফোল্ডার সিলেক্ট (`C:` ড্রাইভ ভরার সমাধান):** ওপরের **ড্রাইভ ও স্টোরেজ** বাটন থেকে সরাসরি আপনার ফাঁকা ড্রাইভ (`D:\`, `E:\` ইত্যাদি ফ্রি স্পেসসহ) সিলেক্ট বা নেটিভ উইন্ডোজ ডায়ালগে ফোল্ডার নির্বাচন করা যাবে — আগের ফাইলগুলো এক ক্লিকেই নতুন ড্রাইভে সরানো যায় এবং সব টেম্প ফাইল (`TMP`/`TEMP`) সেই ড্রাইভেই থাকে।
-          - **জিরো-ব্লোট স্ট্রিমিং OCR ও ক্যাশ পরিষ্কার:** আগে থেকে সব পাতার JPEG রেন্ডার করে শত শত MB জমা রাখা বন্ধ করা হয়েছে — প্রতিটি পাতা/ব্যাচ OCR শেষেই টেম্প ইমেজ ডিলিট হয়, প্রিভিউ সরাসরি `book.epub` ZIP থেকে চলে (কোনো আনপ্যাকড `build/` থাকে না), আর এক ক্লিকেই **ক্যাশ পরিষ্কার** ও **সম্পন্ন PDF কপি মুছুন** বাটন যোগ হয়েছে।
-          - **নিজের পছন্দমতো আউটপুট EPUB লোকেশন:** ডিফল্ট আউটপুট ফোল্ডার, বই-ভিত্তিক আউটপুট ফোল্ডার, এবং রেজাল্ট স্ক্রিনে **ফোল্ডারে সেভ করুন… (Save As)** ও **ফোল্ডার খুলুন** অপশন যোগ করা হয়েছে।
-          - **OCR ব্যর্থ হলেও নিজে সম্পাদনা করে EPUB তৈরি:** কোনো PDF থেকে স্বয়ংক্রিয়ভাবে কন্টেন্ট তৈরি করতে ব্যর্থ হলে বা বিরতি দিলে সরাসরি **নিজে সম্পাদনা করে EPUB তৈরি করুন** বাটনে ক্লিক করে বামের স্ক্যান দেখে ডানে লেখা যোগ বা ১ ক্লিকে **পৃষ্ঠা ছবি যুক্ত করুন** দিয়ে EPUB তৈরি করা যাবে।
-          - **পোর্টেবল মোড ও বাংলা UI পলিশ:** `Windows-Portable.zip` যেকোনো ড্রাইভে (`D:\PuthiPress\`) আনজিপ করলে স্বয়ংক্রিয়ভাবে সেই ফোল্ডারেই সব ডাটা রাখে (`C:` স্পর্শ করে না)। পাশাপাশি পুরো বাংলা UI-তে আরও পরিশীলিত ভাষা (`নির্বাচন করুন` / `সিলেক্ট করুন`) যুক্ত হয়েছে।
+          - **Gemini 4 (`gemini-4-hydrogen` / `neon` / `carbon`) টোকেন ও RPM সাশ্রয় ফিক্স:** Gemini 4 মডেল `minimal` থিংকিং গ্রহণ না করায় আগের ভার্সনে HTTP 400 রিট্রাই ও গোপন `high` থিংকিংয়ে ডাবল RPM ও প্রচুর TPD খরচ হচ্ছিল। `v__VER__`-এ Gemini 4-এ স্বয়ংক্রিয়ভাবে `low` থিংকিং, ৩২K–৬৪K `maxOutputTokens` এবং কমপ্যাক্ট `systemInstruction` (প্রিফিক্স ক্যাশিংসহ) পাঠানো হয়।
+          - **১-ক্লিকে “ফ্রি-টিয়ার সেভার” ও ব্যাচ ১–১০:** Gemini প্যানেলে নতুন **ফ্রি-টিয়ার সেভার** বাটন (`Batch=6`, `Workers=1`, `5 RPM`, `Low Detail`) যোগ হয়েছে। প্রতি রিকোয়েস্টে **১–১০ পাতা ব্যাচিং**, **স্ক্যান ডিটেইল (`Low` ~280 / `Medium` ~560 / `High` ~1120 tok/পাতা)** এবং **RPM স্পিড লিমিটার** (`4–15 RPM`) দিয়ে ফ্রি টিয়ারে ৪২৯ বার্স্ট ছাড়াই বড় বই চালানো যায়।
+          - **খালি স্ক্যান পাতা লোকালি স্কিপ ও দৈনিক কোটা অটো-ফলব্যাক:** সাদা/খালি স্ক্যান পাতা Pillow দিয়ে লোকালি শনাক্ত করে এড়িয়ে যাওয়া হয় (`0 RPM · 0 TPD`)। `gemini-4-hydrogen`-এর দৈনিক কোটা শেষ হলে বাকি পাতা স্বয়ংক্রিয়ভাবে আলাদা ফ্রি কোটাযুক্ত `gemini-3.5-flash-lite`-এ চলতে পারে (অথবা সম্পন্ন পাতা ক্যাশে রেখে নিরাপদে বিরতি দেয়)।
+          - **লাইভ টোকেন মিটার ও মডেল গার্ড:** প্রগ্রেস স্ক্রিনে রিয়েল-টাইম API রিকোয়েস্ট ও টোকেন (`req · tok · think`) দেখা যায়; `gemini-4-neon` প্রিসেট যুক্ত হয়েছে এবং অসামঞ্জস্যপূর্ণ `*-live`/`*-tts` মডেল ID আগে থেকেই পরিষ্কার বার্তাসহ আটকানো হয়।
+          - **আগের সব সুবিধা (`v1.0.2`):** ড্রাইভ ও আউটপুট ফোল্ডার সিলেক্ট (`C:` ড্রাইভ ভরার সমাধান), জিরো-ব্লোট স্ট্রিমিং OCR, Save As ডায়ালগ, এবং OCR ব্যর্থ হলেও নিজে সম্পাদনা করে EPUB তৈরি।
 
           ### ডাউনলোড
           - **Windows ইনস্টলার (সবচেয়ে সহজ):** `PuthiPress-__VER__-Windows-Setup.exe` — ইনস্টলের সময় চাইলে `D:\PuthiPress`-ও নির্বাচন করা যাবে।
@@ -257,7 +257,7 @@ jobs:
 
           ### নোট
           - **Windows SmartScreen:** প্রথমবার *"Windows protected your PC"* দেখালে **More info → Run anyway** নির্বাচন করুন।
-          - **আগের `v1.0.0`/`v1.0.1` ক্যাশ পরিষ্কার:** অ্যাপ খুলে ওপরের **ড্রাইভ ও স্টোরেজ** বাটনে গিয়ে **ক্যাশ পরিষ্কার করুন** চাপলেই পুরোনো `renders/` জায়গা সাথে সাথে খালি হবে।
+          - **ফ্রি টিয়ারে `gemini-4-hydrogen` চালানোর দ্রুত টিপস:** মডেল হিসেবে `gemini-4-hydrogen` সিলেক্ট করে ওপরের **ফ্রি-টিয়ার সেভার** বাটনে ১ বার ক্লিক করে শুরু করুন।
           EOF
           sed -i "s/__VER__/${VER}/g" release_notes.md
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
@@ -265,6 +265,6 @@ jobs:
             gh release edit "${GITHUB_REF_NAME}" --notes-file release_notes.md
           else
             gh release create "${GITHUB_REF_NAME}" artifacts/* \
-              --title "PuthiPress ${GITHUB_REF_NAME} (Windows & Linux — Drive Selector & Manual Recovery)" \
+              --title "PuthiPress ${GITHUB_REF_NAME} (Windows & Linux — Gemini 4 & Free-Tier Optimizer)" \
               --notes-file release_notes.md
           fi

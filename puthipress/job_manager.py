@@ -24,9 +24,15 @@ from PIL import Image
 
 from .epub_builder import build_epub_from_pages
 from .models import ConvertOptions, parse_page_range
-from .ocr_gemini import transcribe_batch_gemini
+from .ocr_gemini import (
+    DailyQuotaExceededError,
+    RequestRateLimiter,
+    resolve_effective_thinking_level,
+    transcribe_batch_gemini,
+    validate_ocr_model_id,
+)
 from .ocr_tesseract import choose_tess_lang, crosscheck_with_tesseract, get_tesseract_status, tesseract_page_to_markdown
-from .pdf_analyzer import analyze_pdf, auto_trim_margins, classify_page, render_page_image
+from .pdf_analyzer import analyze_pdf, auto_trim_margins, classify_page, is_blank_scan_image, render_page_image
 from .storage_config import (
     get_drive_root,
     is_on_system_drive,
@@ -230,6 +236,7 @@ class JobManager:
             "completed_pages": 0,
             "total_selected_pages": analysis["total_pages"],
             "page_info": {},
+            "token_usage": {"prompt": 0, "output": 0, "thinking": 0, "cached": 0, "total": 0, "requests": 0},
             "logs": [],
             "result": None,
             "epub_filename": safe_epub_filename(default_opts.title),
@@ -326,6 +333,12 @@ class JobManager:
             )
             if options.mode == "gemini" and not has_gemini:
                 raise ValueError("Please enter your Gemini API key for Gemini Vision OCR mode.")
+            if options.mode == "gemini" or (
+                options.mode == "auto" and has_gemini and st["analysis"]["doc_type"] != "digital_text"
+            ):
+                validate_ocr_model_id(options.gemini_model)
+                if (options.fallback_model or "").strip():
+                    validate_ocr_model_id(options.fallback_model)
             needs_tess = options.mode == "tesseract" or (
                 options.mode == "auto"
                 and not has_gemini
@@ -353,6 +366,9 @@ class JobManager:
                 (jdir / "pages").mkdir(parents=True, exist_ok=True)
                 (jdir / "figures").mkdir(parents=True, exist_ok=True)
                 st["page_info"] = {}
+                st["token_usage"] = {"prompt": 0, "output": 0, "thinking": 0, "cached": 0, "total": 0, "requests": 0}
+            else:
+                st.setdefault("token_usage", {"prompt": 0, "output": 0, "thinking": 0, "cached": 0, "total": 0, "requests": 0})
 
             now = time.time()
             st["options"] = options.sanitized_dict()
@@ -425,6 +441,26 @@ class JobManager:
             if len(st["logs"]) > 250:
                 st["logs"] = st["logs"][-250:]
         self._emit(job_id, "log", entry)
+
+    def _record_usage(self, job_id: str, usage: Dict[str, int]) -> None:
+        if not usage:
+            return
+        with self._lock:
+            st = self._state_cache.get(job_id)
+            if not st:
+                return
+            tu = st.setdefault(
+                "token_usage",
+                {"prompt": 0, "output": 0, "thinking": 0, "cached": 0, "total": 0, "requests": 0},
+            )
+            tu["prompt"] = int(tu.get("prompt", 0)) + int(usage.get("prompt", 0))
+            tu["output"] = int(tu.get("output", 0)) + int(usage.get("output", 0))
+            tu["thinking"] = int(tu.get("thinking", 0)) + int(usage.get("thinking", 0))
+            tu["cached"] = int(tu.get("cached", 0)) + int(usage.get("cached", 0))
+            tu["total"] = int(tu.get("total", 0)) + int(usage.get("total", 0))
+            tu["requests"] = int(tu.get("requests", 0)) + int(usage.get("requests", 1))
+            snap = dict(tu)
+        self._emit(job_id, "usage", snap)
 
     def _resolve_page_engine(self, page_kind: str, options: ConvertOptions, has_gemini: bool, has_tess: bool) -> str:
         if options.mode == "text":
@@ -516,7 +552,7 @@ class JobManager:
                     mdp = pages_dir / f"page_{pno:03d}.md"
                     prev_entry = existing_info.get(str(pno))
                     return mdp.is_file() and bool(prev_entry) and (
-                        bool(prev_entry.get("edited")) or prev_entry.get("method") == engine
+                        bool(prev_entry.get("edited")) or prev_entry.get("method") in (engine, "blank")
                     )
 
                 for p, eng in plan:
@@ -556,11 +592,14 @@ class JobManager:
             # Streaming just-in-time temp renderer (each rendered JPEG is unlinked immediately after OCR)
             self.tmp_dir.mkdir(parents=True, exist_ok=True)
             render_lock = threading.Lock()
+            quota_pause_msg: Dict[str, Optional[str]] = {"msg": None}
 
-            def _render_temp_page(pno: int) -> Path:
+            def _render_temp_page(pno: int) -> Optional[Path]:
                 tmp_jpg = self.tmp_dir / f"{job_id}_p{pno:03d}_{uuid.uuid4().hex[:6]}.jpg"
                 with render_lock:
                     im = render_page_image(pdf_path, pno, dpi=options.render_dpi, max_dim=1950)
+                    if is_blank_scan_image(im):
+                        return None
                     im.save(tmp_jpg, "JPEG", quality=90, optimize=True, progressive=False)
                 return tmp_jpg
 
@@ -571,16 +610,25 @@ class JobManager:
                 eff_bsize = (
                     1
                     if (self.gemini_transport is not None and self.gemini_batch_transport is None)
-                    else max(1, min(5, int(options.batch_size)))
+                    else max(1, min(10, int(options.batch_size)))
                 )
                 batches = [gemini_pages[i : i + eff_bsize] for i in range(0, len(gemini_pages), eff_bsize)]
                 eff_workers = min(options.concurrency, len(batches))
+                eff_thinking = resolve_effective_thinking_level(options.gemini_model, options.thinking_level)
+                rpm_note = f", max_rpm={options.max_rpm}" if options.max_rpm > 0 else ""
+                fallback_id = (options.fallback_model or "").strip()
+                fb_note = f", fallback={fallback_id}" if fallback_id and fallback_id.lower() != options.gemini_model.lower() else ""
                 self._append_log(
                     job_id,
-                    f"Running streaming GEMINI OCR ({options.gemini_model}, thinking={options.thinking_level}) on "
+                    f"Running streaming GEMINI OCR ({options.gemini_model}, thinking={eff_thinking or 'off'}, "
+                    f"res={options.media_resolution}{rpm_note}{fb_note}) on "
                     f"{len(gemini_pages)} page(s) in {len(batches)} batch(es) of up to {eff_bsize} "
                     f"({eff_workers} worker{'s' if eff_workers > 1 else ''})...",
                 )
+
+                rate_limiter = RequestRateLimiter(options.max_rpm)
+                model_lock = threading.Lock()
+                active_model_box = {"model": options.gemini_model}
 
                 def process_gemini_batch(batch_pnos: List[int]) -> None:
                     if cancel_ev.is_set():
@@ -590,24 +638,76 @@ class JobManager:
                         for p in batch_pnos:
                             if cancel_ev.is_set():
                                 raise InterruptedError("Cancelled")
-                            temp_items.append((p, _render_temp_page(p)))
-                        results = transcribe_batch_gemini(
-                            page_items=temp_items,
-                            figures_dir=figures_dir,
-                            api_key=options.gemini_api_key,
-                            model=options.gemini_model,
-                            thinking_level=options.thinking_level,
-                            language=options.language,
-                            verbatim=options.verbatim,
-                            extract_figures=options.extract_figures,
-                            strip_headers_footers=options.strip_headers_footers,
-                            link_footnotes=options.link_footnotes,
-                            cancel_event=cancel_ev,
-                            transport_fn=self.gemini_transport,
-                            batch_transport_fn=self.gemini_batch_transport,
-                        )
+                            rendered = _render_temp_page(p)
+                            if rendered is None:
+                                (pages_dir / f"page_{p:03d}.md").write_text(
+                                    f"<!-- PDF_PAGE: {p:03d} | BOOK_PAGE: NONE -->\n",
+                                    encoding="utf-8",
+                                )
+                                self._record_page(job_id, p, "blank", "NONE", 0, None, False)
+                                self._append_log(
+                                    job_id,
+                                    f"Page {p}: blank scanned sheet detected locally — skipped (0 API tokens / 0 RPM).",
+                                )
+                                continue
+                            temp_items.append((p, rendered))
+                        if not temp_items:
+                            return
+
+                        def _call_batch(model_name: str):
+                            return transcribe_batch_gemini(
+                                page_items=temp_items,
+                                figures_dir=figures_dir,
+                                api_key=options.gemini_api_key,
+                                model=model_name,
+                                thinking_level=options.thinking_level,
+                                media_resolution=options.media_resolution,
+                                language=options.language,
+                                verbatim=options.verbatim,
+                                extract_figures=options.extract_figures,
+                                strip_headers_footers=options.strip_headers_footers,
+                                link_footnotes=options.link_footnotes,
+                                cancel_event=cancel_ev,
+                                transport_fn=self.gemini_transport,
+                                batch_transport_fn=self.gemini_batch_transport,
+                                rate_limiter=rate_limiter,
+                                on_usage=lambda u: self._record_usage(job_id, u),
+                            )
+
+                        with model_lock:
+                            cur_model = active_model_box["model"]
+                        try:
+                            results = _call_batch(cur_model)
+                        except DailyQuotaExceededError as dq_err:
+                            if fallback_id and fallback_id.lower() != cur_model.lower():
+                                with model_lock:
+                                    switched_now = active_model_box["model"].lower() != fallback_id.lower()
+                                    active_model_box["model"] = fallback_id
+                                if switched_now:
+                                    self._append_log(
+                                        job_id,
+                                        f"Daily quota (TPD/RPD) reached on '{cur_model}' — automatically switching remaining pages to '{fallback_id}'.",
+                                        level="warn",
+                                    )
+                                try:
+                                    results = _call_batch(fallback_id)
+                                except DailyQuotaExceededError as dq_err2:
+                                    quota_pause_msg["msg"] = (
+                                        f"Daily quota exhausted on both '{cur_model}' and '{fallback_id}'. "
+                                        f"All completed pages are safely cached — Resume later or edit manually. ({dq_err2})"
+                                    )
+                                    cancel_ev.set()
+                                    raise InterruptedError(quota_pause_msg["msg"]) from dq_err2
+                            else:
+                                quota_pause_msg["msg"] = (
+                                    f"Daily quota (TPD/RPD) exhausted on '{cur_model}'. "
+                                    f"All completed pages are safely cached — switch model or Resume tomorrow. ({dq_err})"
+                                )
+                                cancel_ev.set()
+                                raise InterruptedError(quota_pause_msg["msg"]) from dq_err
+
                         img_lookup = dict(temp_items)
-                        for p in batch_pnos:
+                        for p, _ in temp_items:
                             if cancel_ev.is_set():
                                 raise InterruptedError("Cancelled")
                             md, bp, figs = results[p]
@@ -646,6 +746,17 @@ class JobManager:
                             cancel_ev.set()
                             raise
 
+                if not cancel_ev.is_set():
+                    with self._lock:
+                        tu = dict(self._state_cache[job_id].get("token_usage") or {})
+                    if tu.get("requests", 0) > 0:
+                        cached_part = f" · cached {tu['cached']:,}" if tu.get("cached", 0) else ""
+                        self._append_log(
+                            job_id,
+                            f"Gemini usage summary: {tu['requests']} req · {tu['total']:,} tok "
+                            f"(in {tu['prompt']:,} · out {tu['output']:,} · think {tu['thinking']:,}{cached_part}).",
+                        )
+
             if tess_pages and not cancel_ev.is_set():
                 tess_lang = choose_tess_lang(options.language, tess_status, strict_auto_bn=strict_auto_bn)
                 if not tess_status.get("has_ben"):
@@ -667,6 +778,13 @@ class JobManager:
                     if cancel_ev.is_set():
                         raise InterruptedError("Cancelled")
                     img_path = _render_temp_page(p)
+                    if img_path is None:
+                        (pages_dir / f"page_{p:03d}.md").write_text(
+                            f"<!-- PDF_PAGE: {p:03d} | BOOK_PAGE: NONE -->\n",
+                            encoding="utf-8",
+                        )
+                        self._record_page(job_id, p, "blank", "NONE", 0, None, False)
+                        return
                     try:
                         md, bp = tesseract_page_to_markdown(
                             image_path=img_path,
@@ -693,7 +811,10 @@ class JobManager:
                             raise
 
             if cancel_ev.is_set():
-                raise InterruptedError("Conversion paused by user. Cached pages were preserved — Resume or edit manually anytime.")
+                raise InterruptedError(
+                    quota_pause_msg["msg"]
+                    or "Conversion paused by user. Cached pages were preserved — Resume or edit manually anytime."
+                )
 
             # Assemble EPUB 3 package
             self._assemble(job_id, options, selected)

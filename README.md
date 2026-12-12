@@ -8,7 +8,7 @@
 
 - **হাইব্রিড কনভার্সন ইঞ্জিন (`Smart Auto`)**
   - **ডিজিটাল ইউনিকোড PDF:** কোনো API key ছাড়াই সাথে সাথে অফলাইনে ফন্ট সাইজ, বোল্ড/ইটালিক, শিরোনাম, হেডার-ফুটার বাদ দেওয়া, ফুটনোট ও এমবেডেড ছবি আলাদা করে নেয়।
-  - **স্ক্যান করা PDF ও পুরোনো বিজয়/নন-ইউনিকোড PDF:** স্বয়ংক্রিয়ভাবে শনাক্ত করে **Gemini Vision AI** (নিজের API key দিলে — সক্রিয় `gemini-3.5-flash-lite` / `3.6-flash` / `3.8-flash` / `4-hydrogen` / `4-carbon` প্রিসেট, লাইভ **Fetch Models** বাটন, কাস্টম মডেল ID এবং **প্রতি রিকোয়েস্টে ১–৫ পাতা ব্যাচিং**) অথবা **বিল্ট-ইন অফলাইন Tesseract OCR** (`ben` `tessdata_best` + `eng`)-এ রূপান্তর করে।
+  - **স্ক্যান করা PDF ও পুরোনো বিজয়/নন-ইউনিকোড PDF:** স্বয়ংক্রিয়ভাবে শনাক্ত করে **Gemini Vision AI** (নিজের API key দিলে — `gemini-3.5-flash-lite`, `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-4-carbon` প্রিসেট, লাইভ **Fetch Models**, **১–১০ পাতা ব্যাচিং**, **ফ্রি-টিয়ার সেভার**, `mediaResolution` টোকেন কন্ট্রোল, RPM প্যাসার, খালি স্ক্যান পাতা লোকালি স্কিপ ও দৈনিক কোটা অটো-ফলব্যাক) অথবা **বিল্ট-ইন অফলাইন Tesseract OCR** (`ben` `tessdata_best` + `eng`)-এ রূপান্তর করে।
 - **বিল্ট-ইন অফলাইন ফন্ট:** `Noto Serif` ও `Noto Serif Bengali` (মোট ৬টি TTF ফাইল) অ্যাপের ভেতরেই বান্ডেল করা আছে — তাই ইন্টারনেট ছাড়াই তৈরি EPUB-এ যুক্তাক্ষর ও ইংরেজি ইটালিক সুন্দরভাবে দেখাবে।
 - **পপ-আপ ফুটনোট ও ক্লিকেবল নির্ঘণ্ট:** EPUB 3 `noteref` / `footnote` পপ-আপ + রিটার্ন লিংক (`↩`), অদৃশ্য মুদ্রিত পৃষ্ঠা অ্যাংকর (`page-list`), এবং নির্ঘণ্ট/Index-এর পৃষ্ঠা নম্বরে অটো হাইপারলিংক।
 - **কভার অটো-ক্রপ ও রিপ্লেস:** প্রথম পৃষ্ঠার বাড়তি সাদা স্ক্যান মার্জিন নিজে থেকেই ছেঁটে দেয়; চাইলে নিজের কভার ছবিও আপলোড করা যাবে।
@@ -76,8 +76,8 @@
 # ডিজিটাল টেক্সট PDF (অফলাইন)
 python cli.py book.pdf -o book.epub
 
-# স্ক্যান করা বাংলা PDF (Gemini Vision AI — ৩ পাতা করে ব্যাচ)
-python cli.py scanned_bn.pdf -o book.epub --mode gemini --lang bn --gemini-key "YOUR_KEY" --model gemini-3.5-flash-lite --batch-size 3 --thinking minimal --pages "1-20"
+# স্ক্যান করা বাংলা PDF (Gemini 4 Hydrogen — ফ্রি-টিয়ার সেভার ফ্ল্যাগসহ)
+python cli.py scanned_bn.pdf -o book.epub --mode gemini --lang bn --gemini-key "YOUR_KEY" --model gemini-4-hydrogen --batch-size 6 --media-res low --max-rpm 5 --fallback-model gemini-3.5-flash-lite --pages "1-20"
 
 # স্ক্যান করা PDF (সম্পূর্ণ অফলাইন Tesseract)
 python cli.py scanned.pdf -o book.epub --mode tesseract --lang bn+en

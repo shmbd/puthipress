@@ -237,6 +237,25 @@ def render_page_image(pdf_path: Path, page_num_1: int, dpi: int = 180, max_dim: 
         doc.close()
 
 
+def is_blank_scan_image(im: Image.Image) -> bool:
+    """Detect genuinely blank / near-white scanned book leaves locally (saving API RPM & tokens).
+    Ignores outer 5% scanner edge shadow and uses a conservative threshold so sparse title/dedication pages are never skipped."""
+    thumb = im.convert("L")
+    thumb.thumbnail((220, 220), Image.Resampling.BILINEAR)
+    w, h = thumb.size
+    if w < 20 or h < 20:
+        return False
+    bx, by = max(1, int(w * 0.05)), max(1, int(h * 0.05))
+    inner = thumb.crop((bx, by, w - bx, h - by))
+    hist = inner.histogram()
+    total = max(inner.width * inner.height, 1)
+    # Pixels darker than 220 represent actual ink/print (allowing mild paper aging/cream tint)
+    dark = sum(hist[:220])
+    # Also check contrast spread so faint pale gray scans aren't misread as blank
+    very_dark = sum(hist[:185])
+    return (dark / total) < 0.0012 and (very_dark / total) < 0.0005
+
+
 def crop_normalized_figure(
     page_image_path: Path,
     bbox_norm: Tuple[int, int, int, int],

@@ -1,7 +1,8 @@
 """Gemini Vision REST API client for high-accuracy Bangla & English scanned book pages.
-Supports Gemini 3.x / 4.x models (default temperature + configurable thinkingLevel),
-live model listing via the user's key, multi-page batching (1-5 pages per API request)
-to cut API quota usage dramatically, and automatic [[FIGURE: ymin,xmin,ymax,xmax | caption]] cropping."""
+Supports Gemini 3.x / 4.x models (default temperature, model-aware thinkingLevel with automatic
+minimal->low mapping on Gemini 4, mediaResolution low/medium/high, compact systemInstruction
+for implicit prefix caching, live model listing, multi-page batching 1-10 pages/request,
+RPM request pacing, daily-quota detection, token usage telemetry, and figure auto-cropping)."""
 
 from __future__ import annotations
 
@@ -24,74 +25,149 @@ FIGURE_BBOX_RE = re.compile(
 HEADER_LINE_RE = re.compile(r"^<!--\s*PDF_PAGE:\s*(\d+)\s*\|\s*BOOK_PAGE:\s*(.+?)\s*-->$")
 BATCH_MARKER_RE = re.compile(r"^<<<PUTHIPRESS_PAGE:(\d+)>>>\s*$", re.M)
 HEADER_ANY_RE = re.compile(r"^(<!--\s*PDF_PAGE:\s*(\d+)\s*\|\s*BOOK_PAGE:\s*.+?-->)\s*$", re.M)
-EXCLUDE_MODEL_RE = re.compile(r"(embedding|tts|live|audio|imagen|veo|aqa|robotics|computer-use|learnlm|genie|transcribe)", re.I)
+EXCLUDE_MODEL_RE = re.compile(
+    r"(embedding|tts|live|audio|imagen|veo|aqa|robotics|computer-use|learnlm|genie|transcribe|decision|nano-banana|omni)",
+    re.I,
+)
+DAILY_QUOTA_RE = re.compile(
+    r"(perday|per_day|requestsperday|tokensperday|generate_requests_per_day|daily\s+limit|\btpd\b|\brpd\b)",
+    re.I,
+)
+RETRY_IN_RE = re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*s", re.I)
+
+MEDIA_RESOLUTION_MAP = {
+    "low": "MEDIA_RESOLUTION_LOW",
+    "medium": "MEDIA_RESOLUTION_MEDIUM",
+    "high": "MEDIA_RESOLUTION_HIGH",
+}
+
+
+class DailyQuotaExceededError(RuntimeError):
+    """Raised immediately when the Gemini API reports daily (RPD/TPD) quota exhaustion."""
+
+
+class RequestRateLimiter:
+    """Thread-safe cooperative request pacer that spaces API calls to prevent RPM 429 bursts."""
+
+    def __init__(self, max_rpm: int = 0):
+        self.max_rpm = max(0, int(max_rpm or 0))
+        self.min_interval = (60.0 / self.max_rpm) if self.max_rpm > 0 else 0.0
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def acquire(self, cancel_event: Optional[threading.Event] = None) -> None:
+        if self.min_interval <= 0.0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            wait_until = max(now, self._next_allowed)
+            self._next_allowed = wait_until + self.min_interval
+        while True:
+            rem = wait_until - time.monotonic()
+            if rem <= 0:
+                return
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Conversion cancelled by user.")
+            time.sleep(min(0.25, rem))
 
 
 def _is_gemini_3_or_newer(model_id: str) -> bool:
-    return bool(re.search(r"gemini-(?:[3-9]|[1-9]\d)(?:[.\-]|$)", model_id.lower()))
+    return bool(re.search(r"gemini-(?:[3-9]|[1-9]\d)(?:[.\-]|$)", (model_id or "").lower()))
 
 
-def _common_rules(
-    language: str,
-    verbatim: bool,
-    extract_figures: bool,
-    strip_headers_footers: bool,
-    link_footnotes: bool,
-) -> Tuple[str, str]:
+def _is_gemini_4(model_id: str) -> bool:
+    return bool(re.search(r"gemini-(?:[4-9]|[1-9]\d)(?:[.\-]|$)", (model_id or "").lower()))
+
+
+def resolve_effective_thinking_level(model_id: str, requested: str = "minimal") -> str:
+    """Resolve valid thinkingLevel per model family.
+    Gemini 4 models (Hydrogen, Neon, Carbon) reject 'minimal' and default to 'high' if omitted,
+    so mapping 'minimal' -> 'low' avoids both wasted HTTP 400 retries and excessive thinking tokens."""
+    req = (requested or "minimal").strip().lower()
+    if _is_gemini_4(model_id):
+        if req in ("low", "medium", "high"):
+            return req
+        return "low"
+    if _is_gemini_3_or_newer(model_id):
+        if req in ("minimal", "low", "medium", "high"):
+            return req
+        return "minimal"
+    return ""
+
+
+def validate_ocr_model_id(model_id: str) -> str:
+    """Reject non-OCR specialized endpoints (such as WebSocket Gemini 4 Live or TTS) upfront."""
+    clean = re.sub(r"[^a-zA-Z0-9._\-]", "", (model_id or "").strip())
+    if not clean:
+        return "gemini-3.5-flash-lite"
+    low = clean.lower()
+    if "live" in low:
+        raise ValueError(
+            f"'{clean}' is a real-time Gemini Live API (WebSocket voice/video) model and does not support "
+            "scanned PDF OCR (generateContent). Select 'gemini-4-hydrogen' or 'gemini-3.5-flash-lite' instead."
+        )
+    if EXCLUDE_MODEL_RE.search(low):
+        raise ValueError(
+            f"'{clean}' is not a document OCR generateContent model. "
+            "Select 'gemini-3.5-flash-lite' or 'gemini-4-hydrogen' instead."
+        )
+    return clean
+
+
+def build_system_instruction(
+    language: str = "auto",
+    verbatim: bool = True,
+    extract_figures: bool = True,
+    strip_headers_footers: bool = True,
+    link_footnotes: bool = True,
+) -> str:
+    """Compact (~320-token) static transcription rules placed in systemInstruction
+    to reduce per-request token burn and enable Gemini 4 implicit prefix caching."""
     lang_hint = {
-        "bn": "The book is primarily in Bengali (বাংলা) with occasional English terms/citations.",
-        "en": "The book is in English.",
-        "bn+en": "The book is bilingual Bengali (বাংলা) and English.",
-        "auto": "The book may be in Bengali (বাংলা), English, or mixed Bengali and English.",
-    }.get(language, "The book may be in Bengali (বাংলা) or English.")
+        "bn": "Language: Bengali (বাংলা) with occasional English terms.",
+        "en": "Language: English.",
+        "bn+en": "Language: Bilingual Bengali (বাংলা) and English.",
+        "auto": "Language: Bengali (বাংলা), English, or mixed.",
+    }.get(language, "Language: Bengali or English.")
 
-    fidelity_rule = (
-        "Transcribe EVERY word, number, spelling, archaic form, and punctuation mark STRICTLY verbatim as printed. "
-        "Do NOT summarize, rewrite, paraphrase, modernize spelling, or skip lines."
+    fidelity = (
+        "Transcribe EVERY word, archaic spelling, digit, and punctuation strictly verbatim; never summarize or omit lines."
         if verbatim
-        else "Transcribe EVERY word completely and faithfully without summarizing or skipping lines; fix only obvious mechanical print smudges or split characters."
+        else "Transcribe completely without summarizing; fix only obvious mechanical print smudges."
     )
-    header_rule = (
-        "Do NOT repeat the running page header or bottom running page number inside the body text; put only the printed page number in BOOK_PAGE (or NONE if absent)."
+    hf = (
+        "Omit running page headers/footers from body; put only printed page number in BOOK_PAGE (or NONE)."
         if strip_headers_footers
-        else "Record the printed page number in BOOK_PAGE (or NONE if absent)."
+        else "Put printed page number in BOOK_PAGE (or NONE)."
     )
-    figure_rule = (
-        "If a page contains a map, photo, diagram, chart, or meaningful illustration (not decorative borders/rules), "
-        "insert a standalone line at its reading position using normalized 0–1000 coordinates [ymin, xmin, ymax, xmax] "
-        "tightly framing ONLY the graphic (excluding its printed text caption above/below):\n"
-        "[[FIGURE: ymin,xmin,ymax,xmax | exact printed caption here (or brief alt description if uncaptioned)]]\n"
-        "Do NOT duplicate that caption on a separate paragraph line."
+    fig = (
+        "Figures/maps/diagrams (skip decorative rules): emit standalone line at reading position "
+        "`[[FIGURE: ymin,xmin,ymax,xmax | exact caption]]` (0-1000 coords tightly around graphic only; do not repeat caption)."
         if extract_figures
-        else "Ignore illustrations and transcribe only the text."
+        else "Ignore illustrations; output text only."
     )
-    footnote_rule = (
-        "For superscript footnotes: place `[^N]` (matching the exact printed numeral, e.g. `[^১]` or `[^1]`) inline where it appears. "
-        "At the very bottom of that page's block, add a line `---FOOTNOTES---` followed by each footnote on its own unwrapped line as `[^N]: footnote text`. "
-        "If a bottom footnote continues from the previous page without a leading number, write `[^CONT]: continuation text`. "
-        "If a page has no footnotes, omit `---FOOTNOTES---`."
+    fn = (
+        "Footnotes: inline `[^N]` matching printed numeral; at bottom of that page add `---FOOTNOTES---` then `[^N]: text` "
+        "(unwrapped, one per line; `[^CONT]: text` if continuing from prior page). Omit `---FOOTNOTES---` if none."
         if link_footnotes
-        else "Transcribe any bottom notes cleanly at the end of the page."
+        else "Place bottom notes cleanly at the end of the page."
     )
-    rules = f"""- {header_rule}
-- {fidelity_rule}
-- Use clean NFC Unicode. For Bengali, carefully distinguish similar glyphs (র/ব, য/য়, ড/ড়, ঢ/ঢ়, ই/ঈ, উ/ঊ, ন/ণ, শ/ষ/স, ক্ষ/হ্ম/জ্ঞ, ৎ/ত্, ং/ঃ/ঁ, দাড়ি `।`). Keep Bengali digits (০-৯) where printed in Bengali and ASCII digits (0-9) where printed in English. Escape literal multiplication asterisks as `\\*`.
-- Paragraph flow: join visual line wraps within each paragraph onto a single continuous line. Remove a line-end hyphen ONLY when a single word was split across a line wrap for margin justification; ALWAYS preserve genuine compound hyphens (e.g., এপার-ওপার, ব-দ্বীপ, self-contained). Separate distinct paragraphs with one blank line.
-- Cross-page continuation: if the VERY FIRST line of body prose on a page is NOT indented and continues an unfinished paragraph from the previous page (not a heading, table, figure, or new list/bibliography/index entry), start that line with `{{{{CONT}}}} `.
-- Headings & structure:
-  - `# Title` for major chapter/part titles (if ordinal like `প্রথম অধ্যায়` / `Chapter 1` and title are separate lines, output two `# ` lines separated by a blank line).
-  - `## Heading` for section subheadings or standalone section numbers (`## ১`, `## 2`).
-  - `### Heading` for minor sub-subheadings.
-  - `**bold**` and `*italic*` only where visibly styled (close inline emphasis at the bottom of a page if a quote continues onto the next page).
-  - `> ` prefix for indented prose blockquotes.
-  - Wrap poems/song lyrics (where line breaks matter) inside `:::poem` and `:::`.
-  - Wrap dedication page lines inside `:::dedication` and `:::`.
-  - Keep tables as clean GitHub Markdown pipe tables.
-  - Read multi-column pages (such as indexes) strictly in column order: left column top-to-bottom, then right column top-to-bottom, keeping alphabetical headers as `## A` / `## অ` and each complete entry on its own line separated by blank lines.
-  - Preserve list markers exactly as printed (`১.`, `১।`, `1.`, `(a)`, `- `).
-- {figure_rule}
-- {footnote_rule}"""
-    return lang_hint, rules
+    return (
+        f"You are a scholarly book OCR transcriber for EPUB 3. {lang_hint}\n"
+        "Output ONLY clean Markdown (no preamble, no ``` fences).\n"
+        "RULES:\n"
+        f"- {hf}\n"
+        f"- {fidelity}\n"
+        "- NFC Unicode. Bengali glyphs: distinguish র/ব, য/য়, ড/ড়, ঢ/ঢ়, ই/ঈ, উ/ঊ, ন/ণ, শ/ষ/স, ক্ষ/হ্ম/জ্ঞ, ৎ/ত্, ং/ঃ/ঁ, দাড়ি `।`. "
+        "Keep Bengali digits (০-৯) in Bengali and ASCII (0-9) in English. Escape literal `*` as `\\*`.\n"
+        "- Join wrapped lines inside paragraphs; remove wrap-only end-hyphens, preserve compound hyphens (এপার-ওপার, self-contained). Blank line between paragraphs.\n"
+        "- If first prose line continues an unfinished paragraph from prior page (not indented/heading/list/table), prefix `{{CONT}} `.\n"
+        "- Structure: `# ` chapter/part titles (two `# ` lines if ordinal & title split), `## ` subheadings/section numbers, `### ` minor heads, "
+        "`**bold**`/`*italic*` only where printed (close emphasis before page break), `> ` blockquotes, `:::poem`...`:::` lyrics, "
+        "`:::dedication`...`:::` dedications, GitHub pipe tables, preserve list markers, read multi-column indexes column-by-column.\n"
+        f"- {fig}\n"
+        f"- {fn}"
+    )
 
 
 def build_ocr_prompt(
@@ -102,14 +178,10 @@ def build_ocr_prompt(
     strip_headers_footers: bool = True,
     link_footnotes: bool = True,
 ) -> str:
-    lang_hint, rules = _common_rules(language, verbatim, extract_figures, strip_headers_footers, link_footnotes)
     return (
-        f"You are a meticulous scholarly book transcriber preparing scanned PDF page {pdf_page} for an EPUB 3 edition.\n"
-        f"{lang_hint}\n\n"
-        "OUTPUT ONLY the clean Markdown for this single page — no preamble, no explanation, and do NOT wrap in ```markdown fences.\n"
+        f"Transcribe scanned PDF page {pdf_page} into EPUB 3 Markdown.\n"
         f"First line MUST be strictly:\n<!-- PDF_PAGE: {pdf_page:03d} | BOOK_PAGE: YYY -->\n"
-        f"If the page is completely blank, output ONLY `<!-- PDF_PAGE: {pdf_page:03d} | BOOK_PAGE: NONE -->`.\n\n"
-        f"RULES:\n{rules}\n"
+        f"If completely blank, output ONLY `<!-- PDF_PAGE: {pdf_page:03d} | BOOK_PAGE: NONE -->`."
     )
 
 
@@ -121,20 +193,14 @@ def build_batch_ocr_prompt(
     strip_headers_footers: bool = True,
     link_footnotes: bool = True,
 ) -> str:
-    lang_hint, rules = _common_rules(language, verbatim, extract_figures, strip_headers_footers, link_footnotes)
     plist = ", ".join(str(p) for p in pdf_pages)
     first_p = pdf_pages[0]
     return (
-        f"You are a meticulous scholarly book transcriber preparing {len(pdf_pages)} consecutive scanned PDF pages "
-        f"(PDF pages: {plist}) for an EPUB 3 edition.\n"
-        f"{lang_hint}\n\n"
-        "OUTPUT ONLY the clean Markdown for ALL provided pages in exact order — no preamble, no summary, and do NOT wrap in ```markdown fences.\n"
-        "You MUST start EACH page section on its own line with the exact delimiter `<<<PUTHIPRESS_PAGE:N>>>` "
-        "(using the integer PDF page number N shown before each image), immediately followed on the next line by "
-        "`<!-- PDF_PAGE: NNN | BOOK_PAGE: YYY -->` (zero-padded 3-digit NNN).\n"
-        f"Example start:\n<<<PUTHIPRESS_PAGE:{first_p}>>>\n<!-- PDF_PAGE: {first_p:03d} | BOOK_PAGE: YYY -->\n\n"
-        "Do NOT omit or merge any page delimiter. If a page is completely blank, output its delimiter and `BOOK_PAGE: NONE`.\n\n"
-        f"RULES (apply strictly to EVERY page):\n{rules}\n"
+        f"Transcribe ALL {len(pdf_pages)} scanned PDF pages ({plist}) in exact order.\n"
+        "Start EACH page on its own line with `<<<PUTHIPRESS_PAGE:N>>>` (integer N), immediately followed by "
+        "`<!-- PDF_PAGE: NNN | BOOK_PAGE: YYY -->` (3-digit NNN).\n"
+        f"Example:\n<<<PUTHIPRESS_PAGE:{first_p}>>>\n<!-- PDF_PAGE: {first_p:03d} | BOOK_PAGE: YYY -->\n"
+        "Never omit or merge any page delimiter. If a page is blank, output its delimiter and `BOOK_PAGE: NONE`."
     )
 
 
@@ -180,7 +246,7 @@ def list_gemini_models(api_key: str, timeout_sec: int = 20) -> List[Dict[str, st
         major = int(vm.group(1)) if vm else 0
         minor = int(vm.group(2)) if (vm and vm.group(2)) else 0
         is_preview = 1 if ("preview" in mid or "exp" in mid) else 0
-        is_lite = 0 if "flash-lite" in mid else (1 if "flash" in mid else 2)
+        is_lite = 0 if "flash-lite" in mid else (1 if ("hydrogen" in mid or "flash" in mid) else 2)
         return (-major, -minor, is_preview, is_lite, mid)
 
     models.sort(key=sort_key)
@@ -199,18 +265,33 @@ def _build_parts_payload(prompt: str, page_images: List[Tuple[int, bytes, str]])
     return parts
 
 
+def _parse_usage_metadata(data: Dict) -> Dict[str, int]:
+    u = data.get("usageMetadata") or {}
+    return {
+        "prompt": int(u.get("promptTokenCount") or 0),
+        "output": int(u.get("candidatesTokenCount") or 0),
+        "thinking": int(u.get("thoughtsTokenCount") or 0),
+        "cached": int(u.get("cachedContentTokenCount") or 0),
+        "total": int(u.get("totalTokenCount") or 0),
+        "requests": 1,
+    }
+
+
 def _post_generate(
     endpoint_model: str,
     parts: List[Dict],
     api_key: str,
     gen_config: Dict,
     timeout_sec: int,
-) -> str:
+    system_instruction: Optional[str] = None,
+) -> Tuple[str, Dict[str, int]]:
     url = f"https://generativelanguage.googleapis.com/v1beta/{endpoint_model}:generateContent"
-    payload = {
+    payload: Dict = {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": gen_config,
     }
+    if system_instruction:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -223,6 +304,7 @@ def _post_generate(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
+    usage = _parse_usage_metadata(data)
     candidates = data.get("candidates") or []
     if not candidates:
         block_reason = (data.get("promptFeedback") or {}).get("blockReason")
@@ -232,7 +314,34 @@ def _post_generate(
     texts = [p.get("text", "") for p in out_parts if not p.get("thought") and p.get("text")]
     if not texts:
         raise RuntimeError(f"Gemini returned empty text (finishReason={cand.get('finishReason')}).")
-    return "\n".join(texts)
+    return "\n".join(texts), usage
+
+
+def build_generation_config(
+    model: str,
+    num_pages: int,
+    thinking_level: str = "minimal",
+    media_resolution: str = "medium",
+) -> Dict:
+    """Build Gemini 3 / Gemini 4 / legacy generationConfig cleanly (exposed for unit testing)."""
+    safe_model = validate_ocr_model_id(model)
+    if _is_gemini_4(safe_model):
+        # Gemini 4 shares maxOutputTokens across thinking + answer; keep >= 32K floor per docs
+        max_tokens = min(65536, max(32768, 8192 * max(1, num_pages)))
+    else:
+        max_tokens = min(65536, max(8192, 6144 * max(1, num_pages)))
+
+    gen_config: Dict = {"maxOutputTokens": max_tokens}
+    if _is_gemini_3_or_newer(safe_model):
+        eff_lvl = resolve_effective_thinking_level(safe_model, thinking_level)
+        if eff_lvl:
+            gen_config["thinkingConfig"] = {"thinkingLevel": eff_lvl}
+        mr = MEDIA_RESOLUTION_MAP.get((media_resolution or "medium").lower())
+        if mr:
+            gen_config["mediaResolution"] = mr
+    else:
+        gen_config["temperature"] = 0.05
+    return gen_config
 
 
 def call_gemini_generate(
@@ -243,6 +352,9 @@ def call_gemini_generate(
     timeout_sec: int = 120,
     mime_type: str = "image/jpeg",
     thinking_level: str = "minimal",
+    media_resolution: str = "medium",
+    system_instruction: Optional[str] = None,
+    on_usage: Optional[Callable[[Dict[str, int]], None]] = None,
 ) -> str:
     """Invoke generateContent for a single scanned page."""
     return call_gemini_generate_multi(
@@ -252,6 +364,9 @@ def call_gemini_generate(
         model=model,
         timeout_sec=timeout_sec,
         thinking_level=thinking_level,
+        media_resolution=media_resolution,
+        system_instruction=system_instruction,
+        on_usage=on_usage,
     )
 
 
@@ -260,34 +375,50 @@ def call_gemini_generate_multi(
     prompt: str,
     api_key: str,
     model: str = "gemini-3.5-flash-lite",
-    timeout_sec: int = 180,
+    timeout_sec: int = 240,
     thinking_level: str = "minimal",
+    media_resolution: str = "medium",
+    system_instruction: Optional[str] = None,
+    on_usage: Optional[Callable[[Dict[str, int]], None]] = None,
 ) -> str:
     """Invoke generateContent for 1..N scanned pages respecting Gemini 3+/4 generationConfig conventions."""
-    safe_model = re.sub(r"[^a-zA-Z0-9._\-]", "", model.strip()) or "gemini-3.5-flash-lite"
+    safe_model = validate_ocr_model_id(model)
     endpoint_model = safe_model if safe_model.startswith("models/") else f"models/{safe_model}"
     parts = _build_parts_payload(prompt, page_images)
-    max_tokens = min(65536, max(8192, 6144 * len(page_images)))
-    gen_config: Dict = {"maxOutputTokens": max_tokens}
+    gen_config = build_generation_config(
+        model=safe_model,
+        num_pages=len(page_images),
+        thinking_level=thinking_level,
+        media_resolution=media_resolution,
+    )
 
-    is_modern = _is_gemini_3_or_newer(safe_model)
-    if is_modern:
-        # Gemini 3.x / 4.x models recommend leaving temperature at default and tuning thinkingLevel
-        lvl = thinking_level if thinking_level in ("minimal", "low", "medium") else "minimal"
-        gen_config["thinkingConfig"] = {"thinkingLevel": lvl}
-    else:
-        gen_config["temperature"] = 0.05
-
-    try:
-        return _post_generate(endpoint_model, parts, api_key, gen_config, timeout_sec)
-    except urllib.error.HTTPError as e:
-        if e.code == 400 and "thinkingConfig" in gen_config:
+    # Selective HTTP 400 fallback: drop ONLY the unsupported parameter without disturbing others
+    cfg = dict(gen_config)
+    for _ in range(3):
+        try:
+            text, usage = _post_generate(
+                endpoint_model, parts, api_key, cfg, timeout_sec, system_instruction=system_instruction
+            )
+            if on_usage is not None:
+                on_usage(usage)
+            return text
+        except urllib.error.HTTPError as e:
+            if e.code != 400:
+                raise
             err_txt = e.read().decode("utf-8", errors="replace")
-            if "thinking" in err_txt.lower():
-                fallback_cfg = {"maxOutputTokens": max_tokens}
-                return _post_generate(endpoint_model, parts, api_key, fallback_cfg, timeout_sec)
+            low_err = err_txt.lower()
+            if ("mediaresolution" in low_err or "media_resolution" in low_err) and "mediaResolution" in cfg:
+                cfg.pop("mediaResolution", None)
+                continue
+            if "thinking" in low_err and "thinkingConfig" in cfg:
+                # If minimal rejected on an unrecognized G4 alias, try 'low' before stripping!
+                if cfg["thinkingConfig"].get("thinkingLevel") == "minimal":
+                    cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+                else:
+                    cfg.pop("thinkingConfig", None)
+                continue
             raise urllib.error.HTTPError(e.url, e.code, e.msg, e.hdrs, None) from RuntimeError(err_txt)
-        raise
+    raise RuntimeError("Gemini generateContent failed after configuration fallback.")
 
 
 def postprocess_gemini_markdown(
@@ -366,40 +497,77 @@ def split_batch_response(raw_text: str, expected_pages: List[int]) -> Dict[int, 
     return out
 
 
+def _is_daily_quota_error(err_body: str) -> bool:
+    return bool(DAILY_QUOTA_RE.search(err_body or ""))
+
+
+def _extract_retry_wait(err_body: str, headers: Optional[object], attempt: int) -> float:
+    if headers is not None:
+        ra = headers.get("Retry-After") if hasattr(headers, "get") else None
+        if ra:
+            try:
+                return max(2.0, min(65.0, float(ra)))
+            except ValueError:
+                pass
+    m = RETRY_IN_RE.search(err_body or "")
+    if m:
+        try:
+            return max(2.0, min(65.0, float(m.group(1)) + 1.0))
+        except ValueError:
+            pass
+    return min(60.0, 5.0 * (2 ** attempt))
+
+
 def _run_with_retries(
     fn: Callable[[], str],
     label: str,
     model: str,
     cancel_event: Optional[threading.Event],
     max_retries: int,
+    rate_limiter: Optional[RequestRateLimiter] = None,
 ) -> str:
     last_err: Optional[Exception] = None
     for attempt in range(max_retries + 1):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Conversion cancelled by user.")
+        if rate_limiter is not None:
+            rate_limiter.acquire(cancel_event)
+        wait_override: Optional[float] = None
         try:
             return fn()
+        except DailyQuotaExceededError:
+            raise
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
-                err_body = e.read().decode("utf-8", errors="replace")[:320] if e.fp else str(e.__cause__ or "")[:320]
+                err_body = e.read().decode("utf-8", errors="replace")[:500] if e.fp else str(e.__cause__ or "")[:500]
+            except Exception:
+                pass
+            detail = err_body
+            try:
+                detail = json.loads(err_body).get("error", {}).get("message", err_body)
             except Exception:
                 pass
             if e.code in (400, 401, 403):
-                detail = err_body
-                try:
-                    detail = json.loads(err_body).get("error", {}).get("message", err_body)
-                except Exception:
-                    pass
-                raise RuntimeError(f"Gemini API rejected the request (HTTP {e.code}): {detail}") from e
+                raise RuntimeError(f"Gemini API rejected the request (HTTP {e.code}): {detail[:260]}") from e
             if e.code == 404:
-                raise RuntimeError(f"Gemini model '{model}' was not found (HTTP 404). Pick another model or click Fetch Models.") from e
-            last_err = RuntimeError(f"Gemini HTTP {e.code}: {err_body[:180]}")
+                raise RuntimeError(
+                    f"Gemini model '{model}' was not found (HTTP 404). Pick another model or click Fetch Models."
+                ) from e
+            if e.code == 429:
+                if _is_daily_quota_error(err_body):
+                    raise DailyQuotaExceededError(
+                        f"Daily quota (TPD/RPD) exhausted on '{model}': {detail[:220]}"
+                    ) from e
+                wait_override = _extract_retry_wait(err_body, e.headers, attempt)
+                last_err = RuntimeError(f"Gemini rate limit (HTTP 429): {detail[:180]}")
+            else:
+                last_err = RuntimeError(f"Gemini HTTP {e.code}: {detail[:180]}")
         except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as e:
             last_err = e
 
         if attempt < max_retries:
-            wait_s = min(35.0, 2.5 * (2 ** attempt))
+            wait_s = wait_override if wait_override is not None else min(35.0, 2.5 * (2 ** attempt))
             deadline = time.monotonic() + wait_s
             while time.monotonic() < deadline:
                 if cancel_event and cancel_event.is_set():
@@ -415,6 +583,7 @@ def transcribe_page_gemini(
     api_key: str,
     model: str = "gemini-3.5-flash-lite",
     thinking_level: str = "minimal",
+    media_resolution: str = "medium",
     language: str = "auto",
     verbatim: bool = True,
     extract_figures: bool = True,
@@ -423,11 +592,21 @@ def transcribe_page_gemini(
     cancel_event: Optional[threading.Event] = None,
     max_retries: int = 4,
     transport_fn: Optional[Callable[..., str]] = None,
+    rate_limiter: Optional[RequestRateLimiter] = None,
+    on_usage: Optional[Callable[[Dict[str, int]], None]] = None,
 ) -> Tuple[str, str, List[str]]:
     """Transcribe a single rendered page JPEG using Gemini Vision with exponential backoff retries."""
     if not api_key or not api_key.strip():
         raise ValueError("Gemini API key is required for AI Vision OCR mode.")
+    validate_ocr_model_id(model)
     image_bytes = image_path.read_bytes()
+    sys_inst = build_system_instruction(
+        language=language,
+        verbatim=verbatim,
+        extract_figures=extract_figures,
+        strip_headers_footers=strip_headers_footers,
+        link_footnotes=link_footnotes,
+    )
     prompt = build_ocr_prompt(
         pdf_page=pdf_page,
         language=language,
@@ -447,9 +626,12 @@ def transcribe_page_gemini(
             model=model,
             mime_type="image/jpeg",
             thinking_level=thinking_level,
+            media_resolution=media_resolution,
+            system_instruction=sys_inst,
+            on_usage=on_usage,
         )
 
-    raw = _run_with_retries(invoke, f"page {pdf_page}", model, cancel_event, max_retries)
+    raw = _run_with_retries(invoke, f"page {pdf_page}", model, cancel_event, max_retries, rate_limiter=rate_limiter)
     return postprocess_gemini_markdown(raw, pdf_page, image_path, figures_dir, extract_figures)
 
 
@@ -459,6 +641,7 @@ def transcribe_batch_gemini(
     api_key: str,
     model: str = "gemini-3.5-flash-lite",
     thinking_level: str = "minimal",
+    media_resolution: str = "medium",
     language: str = "auto",
     verbatim: bool = True,
     extract_figures: bool = True,
@@ -468,8 +651,10 @@ def transcribe_batch_gemini(
     max_retries: int = 4,
     transport_fn: Optional[Callable[..., str]] = None,
     batch_transport_fn: Optional[Callable[..., str]] = None,
+    rate_limiter: Optional[RequestRateLimiter] = None,
+    on_usage: Optional[Callable[[Dict[str, int]], None]] = None,
 ) -> Dict[int, Tuple[str, str, List[str]]]:
-    """Transcribe 1..5 scanned page images in a SINGLE Gemini API request to conserve quota.
+    """Transcribe 1..10 scanned page images in a SINGLE Gemini API request to conserve RPM & TPD.
     Any page unexpectedly omitted by the model is automatically retried individually."""
     if len(page_items) == 1:
         p, ip = page_items[0]
@@ -481,6 +666,7 @@ def transcribe_batch_gemini(
                 api_key=api_key,
                 model=model,
                 thinking_level=thinking_level,
+                media_resolution=media_resolution,
                 language=language,
                 verbatim=verbatim,
                 extract_figures=extract_figures,
@@ -489,11 +675,14 @@ def transcribe_batch_gemini(
                 cancel_event=cancel_event,
                 max_retries=max_retries,
                 transport_fn=transport_fn,
+                rate_limiter=rate_limiter,
+                on_usage=on_usage,
             )
         }
 
     if not api_key or not api_key.strip():
         raise ValueError("Gemini API key is required for AI Vision OCR mode.")
+    validate_ocr_model_id(model)
 
     # When a single-page test stub is supplied without batch_transport_fn, keep single-page contract
     if transport_fn is not None and batch_transport_fn is None:
@@ -505,6 +694,7 @@ def transcribe_batch_gemini(
                 api_key=api_key,
                 model=model,
                 thinking_level=thinking_level,
+                media_resolution=media_resolution,
                 language=language,
                 verbatim=verbatim,
                 extract_figures=extract_figures,
@@ -513,6 +703,8 @@ def transcribe_batch_gemini(
                 cancel_event=cancel_event,
                 max_retries=max_retries,
                 transport_fn=transport_fn,
+                rate_limiter=rate_limiter,
+                on_usage=on_usage,
             )
             for p, ip in page_items
         }
@@ -520,6 +712,13 @@ def transcribe_batch_gemini(
     pdf_pages = [p for p, _ in page_items]
     img_map = {p: ip for p, ip in page_items}
     payload_imgs = [(p, ip.read_bytes(), "image/jpeg") for p, ip in page_items]
+    sys_inst = build_system_instruction(
+        language=language,
+        verbatim=verbatim,
+        extract_figures=extract_figures,
+        strip_headers_footers=strip_headers_footers,
+        link_footnotes=link_footnotes,
+    )
     prompt = build_batch_ocr_prompt(
         pdf_pages=pdf_pages,
         language=language,
@@ -545,9 +744,12 @@ def transcribe_batch_gemini(
             api_key=api_key,
             model=model,
             thinking_level=thinking_level,
+            media_resolution=media_resolution,
+            system_instruction=sys_inst,
+            on_usage=on_usage,
         )
 
-    raw = _run_with_retries(invoke, label, model, cancel_event, max_retries)
+    raw = _run_with_retries(invoke, label, model, cancel_event, max_retries, rate_limiter=rate_limiter)
     split_map = split_batch_response(raw, pdf_pages)
     results: Dict[int, Tuple[str, str, List[str]]] = {}
     for p in pdf_pages:
@@ -562,6 +764,7 @@ def transcribe_batch_gemini(
                 api_key=api_key,
                 model=model,
                 thinking_level=thinking_level,
+                media_resolution=media_resolution,
                 language=language,
                 verbatim=verbatim,
                 extract_figures=extract_figures,
@@ -570,5 +773,7 @@ def transcribe_batch_gemini(
                 cancel_event=cancel_event,
                 max_retries=max_retries,
                 transport_fn=transport_fn,
+                rate_limiter=rate_limiter,
+                on_usage=on_usage,
             )
     return results

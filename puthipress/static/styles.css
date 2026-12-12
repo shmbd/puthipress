@@ -1362,6 +1362,26 @@ html, body {
   font-weight: 600;
 }
 
+.gemini-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.gemini-panel-head .field-note {
+  margin: 0;
+}
+
+.gemini-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .install-guide {
   margin-top: 18px;
   padding-top: 14px;
